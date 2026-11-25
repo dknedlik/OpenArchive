@@ -57,6 +57,9 @@ fn clear_test_env() {
         "OA_ORACLE_CONNECT_STRING",
         "OA_ORACLE_USERNAME",
         "OA_ORACLE_PASSWORD",
+        "OA_ORACLE_WALLET_LOCATION",
+        "OA_ORACLE_WALLET_PASSWORD",
+        "TNS_ADMIN",
         "OA_ORACLE_CALL_TIMEOUT_MS",
         "OA_DB_POOL_MIN",
         "OA_DB_POOL_MAX",
@@ -254,11 +257,14 @@ fn oracle_provider_loads_typed_pool_defaults() {
     std::env::set_var("OA_ORACLE_PASSWORD", "oracle_pass");
 
     let config = AppConfig::from_env().expect("oracle provider should load");
+    assert_eq!(config.vector_store, VectorStoreConfig::OracleNative);
     let RelationalStoreConfig::Oracle(config) = config.relational_store else {
         panic!("expected oracle config");
     };
 
     assert_eq!(config.connect_string, "localhost:1521/FREEPDB1");
+    assert_eq!(config.wallet_location, None);
+    assert_eq!(config.wallet_password, None);
     assert_eq!(config.call_timeout, None);
     assert_eq!(config.pool.min_connections, 1);
     assert_eq!(config.pool.max_connections, 8);
@@ -710,4 +716,77 @@ fn legacy_model_envs_do_not_satisfy_new_contract() {
             key: "OA_HEAVY_MODEL"
         }
     ));
+}
+
+#[test]
+fn oracle_wallet_and_pool_overrides_load_from_env() {
+    let _guard = env_lock();
+    clear_test_env();
+    std::env::set_var("OA_RELATIONAL_STORE", "oracle");
+    std::env::set_var("OA_ORACLE_CONNECT_STRING", "cleanengine_low");
+    std::env::set_var("OA_ORACLE_USERNAME", "open_archive");
+    std::env::set_var("OA_ORACLE_PASSWORD", "secret");
+    std::env::set_var("TNS_ADMIN", "/tmp/fallback-tns");
+    std::env::set_var("OA_ORACLE_WALLET_LOCATION", "/tmp/explicit-wallet");
+    std::env::set_var("OA_ORACLE_WALLET_PASSWORD", "wallet-secret");
+    std::env::set_var("OA_ORACLE_CALL_TIMEOUT_MS", "45000");
+    std::env::set_var("OA_DB_POOL_MIN", "2");
+    std::env::set_var("OA_DB_POOL_MAX", "12");
+    std::env::set_var("OA_DB_POOL_INCREMENT", "2");
+    std::env::set_var("OA_DB_POOL_STMT_CACHE_SIZE", "25");
+    std::env::set_var("OA_DB_POOL_GET_TIMEOUT_MS", "15000");
+    std::env::set_var("OA_DB_POOL_PING_INTERVAL_MS", "90000");
+
+    let config = AppConfig::from_env().expect("oracle config with wallet overrides should load");
+    let RelationalStoreConfig::Oracle(oracle) = config.relational_store else {
+        panic!("expected oracle config");
+    };
+    assert_eq!(
+        oracle.wallet_location,
+        Some(PathBuf::from("/tmp/explicit-wallet"))
+    );
+    assert_eq!(oracle.wallet_password.as_deref(), Some("wallet-secret"));
+    assert_eq!(oracle.call_timeout, Some(Duration::from_millis(45_000)));
+    assert_eq!(oracle.pool.min_connections, 2);
+    assert_eq!(oracle.pool.max_connections, 12);
+    assert_eq!(oracle.pool.connection_increment, 2);
+    assert_eq!(oracle.pool.stmt_cache_size, 25);
+    assert_eq!(oracle.pool.get_timeout, Duration::from_millis(15_000));
+    assert_eq!(oracle.pool.ping_interval, Duration::from_millis(90_000));
+
+    // When OA_ORACLE_WALLET_LOCATION is unset, TNS_ADMIN is used as fallback.
+    std::env::remove_var("OA_ORACLE_WALLET_LOCATION");
+    let fallback = AppConfig::from_env().expect("oracle TNS_ADMIN fallback should load");
+    let RelationalStoreConfig::Oracle(oracle) = fallback.relational_store else {
+        panic!("expected oracle config");
+    };
+    assert_eq!(
+        oracle.wallet_location,
+        Some(PathBuf::from("/tmp/fallback-tns"))
+    );
+}
+
+#[test]
+fn config_file_oracle_store_honors_oracle_env_without_oa_relational_store() {
+    let _guard = env_lock();
+    clear_test_env();
+    std::env::set_var("OA_ORACLE_CONNECT_STRING", "cleanengine_low");
+    std::env::set_var("OA_ORACLE_USERNAME", "open_archive");
+    std::env::set_var("OA_ORACLE_PASSWORD", "secret");
+
+    let file = ConfigFile {
+        database: Some(DatabaseSection {
+            store: Some("oracle".to_string()),
+            path: None,
+        }),
+        ..ConfigFile::default()
+    };
+    let secret_store = SecretStore::new();
+    let config = AppConfig::merge_from_file_and_env(file, &secret_store)
+        .expect("config.toml store=oracle + OA_ORACLE_* env should load Oracle");
+    assert!(matches!(
+        config.relational_store,
+        RelationalStoreConfig::Oracle(_)
+    ));
+    assert_eq!(config.vector_store, VectorStoreConfig::OracleNative);
 }

@@ -1,5 +1,5 @@
 use crate::error::{StorageError, StorageResult};
-use oracle::Connection;
+use oracledb::Connection;
 
 use crate::storage::types::{ImportStatus, NewImport, NewImportObjectRef};
 
@@ -7,20 +7,26 @@ pub fn find_payload_object_id_by_sha256(
     conn: &Connection,
     payload_sha256: &str,
 ) -> StorageResult<Option<String>> {
-    let row = conn
-        .query_row_as::<(String,)>(
-            "SELECT object_id FROM oa_object_ref WHERE sha256 = :1 AND object_kind = 'import_payload'",
-            &[&payload_sha256],
-        )
-        .ok();
-    Ok(row.map(|(object_id,)| object_id))
+    match super::read_statement(
+        conn,
+        "SELECT object_id FROM oa_object_ref WHERE sha256 = :1 AND object_kind = 'import_payload'",
+    )
+    .and_then(|statement| statement.query_row(&[&payload_sha256]))
+    .and_then(|row| row.get(0))
+    {
+        Ok(id) => Ok(Some(id)),
+        Err(source) if matches!(source.kind(), oracledb::ErrorKind::NoDataFound) => Ok(None),
+        Err(source) => Err(StorageError::ListArtifacts {
+            source: Box::new(source),
+        }),
+    }
 }
 
 pub fn insert_payload_object(conn: &Connection, p: &NewImportObjectRef) -> StorageResult<()> {
     conn.execute(
         "INSERT INTO oa_object_ref \
          (object_id, object_kind, storage_provider, storage_key, mime_type, size_bytes, sha256) \
-         VALUES (:1, :2, :3, :4, :5, :6)",
+         VALUES (:1, :2, :3, :4, :5, :6, :7)",
         &[
             &p.object_id,
             &"import_payload",

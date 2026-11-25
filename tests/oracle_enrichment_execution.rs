@@ -15,7 +15,7 @@ use open_archive::storage::{
 };
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn oracle_config() -> Option<OracleConfig> {
     if std::env::var("OA_ORACLE_INTEGRATION_TESTS").is_err() {
@@ -90,10 +90,20 @@ fn test_stub_worker_persists_derivations_and_completes_job() {
 
     let fixture = fixtures::make_test_import_fixture(&fixtures::unique_suffix("wrkor"));
     let job_id = fixture.job_id.clone();
+    let artifact_id = fixture.artifact_id.clone();
     harness
         .import_store()
         .write_import(fixture.write_set)
         .expect("seed import should succeed");
+
+    let reader = harness.read_store();
+    for _ in 0..2 {
+        let artifact = reader
+            .load_artifact_for_enrichment(&artifact_id)
+            .expect("load imported artifact")
+            .expect("imported artifact exists");
+        assert!(!artifact.segments.is_empty());
+    }
 
     let shutdown = ShutdownToken::new();
     let workers = start_enrichment_workers(
@@ -112,37 +122,58 @@ fn test_stub_worker_persists_derivations_and_completes_job() {
     )
     .expect("worker should start");
 
-    std::thread::sleep(Duration::from_millis(150));
+    let conn = open_archive::db::connect(&harness.0).expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reconciliation_status = loop {
+        let status = conn
+            .query_row(
+                "SELECT MAX(job_status) FROM oa_enrichment_job
+             WHERE spawned_by_job_id = :1 AND job_type = 'artifact_reconcile'",
+                &[&job_id],
+            )
+            .and_then(|row| row.get::<Option<String>>(0))
+            .expect("reconciliation job status");
+        if matches!(status.as_deref(), Some("completed" | "failed")) || Instant::now() >= deadline {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     shutdown.signal();
     for worker in workers {
         worker.join().expect("worker should join cleanly");
     }
+    assert_eq!(reconciliation_status.as_deref(), Some("completed"));
 
-    let conn = open_archive::db::connect(&harness.0).expect("connect");
-    let (status,): (String,) = conn
-        .query_row_as(
+    let status: String = conn
+        .query_row(
             "SELECT job_status FROM oa_enrichment_job WHERE job_id = :1",
             &[&job_id],
         )
+        .and_then(|row| row.get(0))
         .expect("job row should exist");
     assert_eq!(status, "completed");
 
-    let (run_count,): (i64,) = conn
-        .query_row_as(
-            "SELECT COUNT(*) FROM oa_derivation_run WHERE job_id = :1",
+    let run_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM oa_derivation_run r
+             JOIN oa_enrichment_job j ON j.job_id = r.job_id
+             WHERE j.spawned_by_job_id = :1 AND r.run_type = 'artifact_reconciliation'",
             &[&job_id],
         )
+        .and_then(|row| row.get(0))
         .expect("run count");
     assert_eq!(run_count, 1);
 
-    let (object_count,): (i64,) = conn
-        .query_row_as(
+    let object_count: i64 = conn
+        .query_row(
             "SELECT COUNT(*) \
              FROM oa_derived_object o \
              JOIN oa_derivation_run r ON r.derivation_run_id = o.derivation_run_id \
-             WHERE r.job_id = :1",
+             JOIN oa_enrichment_job j ON j.job_id = r.job_id \
+             WHERE j.spawned_by_job_id = :1",
             &[&job_id],
         )
+        .and_then(|row| row.get(0))
         .expect("object count");
     assert!(object_count >= 3);
 }

@@ -208,30 +208,42 @@ pub enum ConfigError {
 
 #[derive(Debug, Error)]
 pub enum DbError {
-    #[error("failed to configure Oracle pool ping interval")]
-    ConfigurePoolPingInterval {
-        #[source]
-        source: Box<oracle::Error>,
-    },
-
     #[error("failed to create Oracle pool for connect string {connect_string}")]
     CreatePool {
         connect_string: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to acquire Oracle connection for connect string {connect_string}")]
     AcquireConnection {
         connect_string: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
+    },
+
+    #[error("timed out after {timeout:?} acquiring Oracle connection for {connect_string}")]
+    OraclePoolTimeout {
+        connect_string: String,
+        timeout: std::time::Duration,
+    },
+
+    #[error("failed to start Oracle pool acquisition")]
+    StartOraclePoolAcquisition {
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("Oracle pool acquisition stopped unexpectedly")]
+    OraclePoolAcquisitionStopped {
+        #[source]
+        source: std::sync::mpsc::RecvTimeoutError,
     },
 
     #[error("failed to set Oracle call timeout")]
     SetCallTimeout {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to use Postgres via {connection_string}: {source}")]
@@ -263,43 +275,43 @@ pub enum MigrationsError {
     #[error("failed to ensure oa_schema_migration exists")]
     EnsureSchemaMigrationTable {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to commit oa_schema_migration bootstrap")]
     CommitSchemaMigrationBootstrap {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to reset open_archive schema objects")]
     ResetSchemaObjects {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to load applied migrations")]
     LoadAppliedMigrations {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to read migration history row")]
     ReadMigrationHistoryRow {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to read migration version")]
     ReadMigrationVersion {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to read migration checksum")]
     ReadMigrationChecksum {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to read migration directory {path}")]
@@ -342,21 +354,21 @@ pub enum MigrationsError {
         filename: String,
         statement_preview: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to record migration {filename}")]
     RecordMigration {
         filename: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to commit migration {filename}")]
     CommitMigration {
         filename: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to ensure SQLite migration table")]
@@ -416,34 +428,34 @@ pub enum StorageError {
     UpdateImportCounts {
         import_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to finalize import {import_id}")]
     FinalizeImport {
         import_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to complete import {import_id}")]
     CompleteImport {
         import_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to insert artifact {artifact_id}")]
     InsertArtifact {
         artifact_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to list artifacts")]
     ListArtifacts {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to insert participant {participant_id} for artifact {artifact_id}")]
@@ -451,7 +463,7 @@ pub enum StorageError {
         participant_id: String,
         artifact_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to insert segment {segment_id} for artifact {artifact_id}")]
@@ -459,7 +471,7 @@ pub enum StorageError {
         segment_id: String,
         artifact_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to insert imported note property {property_key} for artifact {artifact_id}")]
@@ -510,7 +522,7 @@ pub enum StorageError {
         derivation_run_id: String,
         artifact_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to insert derived object {derived_object_id} for artifact {artifact_id}")]
@@ -518,14 +530,21 @@ pub enum StorageError {
         derived_object_id: String,
         artifact_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to update derived object status for artifact {artifact_id}")]
     UpdateDerivedObjectStatus {
         artifact_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
+    },
+
+    #[error("failed to {operation}")]
+    OracleDerivation {
+        operation: &'static str,
+        #[source]
+        source: Box<oracledb::Error>,
     },
 
     #[error("invalid derivation write: {detail}")]
@@ -538,14 +557,14 @@ pub enum StorageError {
     ValidateArtifactOwnership {
         artifact_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to validate segment ownership for {segment_id}")]
     ValidateSegmentOwnership {
         segment_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to insert enrichment job {job_id} for artifact {artifact_id}")]
@@ -553,20 +572,27 @@ pub enum StorageError {
         job_id: String,
         artifact_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
+    },
+
+    #[error("failed to {operation}")]
+    OracleBatch {
+        operation: &'static str,
+        #[source]
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to claim next enrichment job")]
     ClaimJob {
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to update enrichment job {job_id} status")]
     UpdateJobStatus {
         job_id: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("invalid job_type '{job_type}' for job {job_id}")]
@@ -600,14 +626,14 @@ pub enum StorageError {
     Commit {
         operation: &'static str,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to rollback after {operation}")]
     Rollback {
         operation: String,
         #[source]
-        source: Box<oracle::Error>,
+        source: Box<oracledb::Error>,
     },
 
     #[error("failed to recover finalization for import {import_id}")]

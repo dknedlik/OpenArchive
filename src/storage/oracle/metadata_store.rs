@@ -7,11 +7,11 @@ use crate::storage::derivation_store::{
     DerivationWriteResult, DerivedMetadataWriteStore, WriteDerivationAttempt,
 };
 use crate::storage::enrichment_state_store::EnrichmentStateStore;
-use crate::storage::types::{ArtifactExtractionResult, ReconciliationDecision};
+use crate::storage::types::{ArtifactExtractionResult, OriginKind, ReconciliationDecision};
 use crate::storage::StorageTx;
 
-use super::tx::{begin_storage_tx, commit_connection, rollback_connection};
-use super::{artifact_link, derivation};
+use super::tx::{begin_storage_tx, in_transaction, rollback_connection};
+use super::{artifact_link, derivation, read_statement};
 
 pub struct OracleDerivedMetadataStore {
     config: OracleConfig,
@@ -30,24 +30,24 @@ fn deserialize_json<T: DeserializeOwned>(json: &str, detail: String) -> StorageR
 }
 
 fn load_json_row<T: DeserializeOwned>(
-    conn: &oracle::Connection,
+    conn: &oracledb::Connection,
     sql: &str,
     id: &str,
     label: &str,
 ) -> StorageResult<Option<T>> {
-    let row = conn
-        .query_row_as::<(String,)>(sql, &[&id])
-        .map(|(json,)| json)
-        .or_else(|source| match source.kind() {
-            oracle::ErrorKind::NoDataFound => Ok(String::new()),
-            _ => Err(StorageError::ListArtifacts {
-                source: Box::new(source),
-            }),
-        })?;
-    if row.is_empty() {
-        return Ok(None);
+    match read_statement(conn, sql)
+        .and_then(|statement| statement.query_row(&[&id]))
+        .and_then(|row| row.get::<String>(0))
+    {
+        Ok(json) => {
+            deserialize_json(&json, format!("failed to deserialize {label} {id}")).map(Some)
+        }
+        Err(source) if matches!(source.kind(), oracledb::ErrorKind::NoDataFound) => Ok(None),
+        Err(source) => Err(derivation::derivation_db_error(
+            "load enrichment state JSON",
+            source,
+        )),
     }
-    deserialize_json(&row, format!("failed to deserialize {label} {id}")).map(Some)
 }
 
 impl DerivedMetadataWriteStore for OracleDerivedMetadataStore {
@@ -57,27 +57,104 @@ impl DerivedMetadataWriteStore for OracleDerivedMetadataStore {
     ) -> StorageResult<DerivationWriteResult> {
         let mut tx = begin_storage_tx(&self.config)?;
 
-        derivation::validate_derivation_attempt(&tx.conn, &attempt)?;
-
         let result = (|| {
+            // Serialize concurrent derivation attempts for the same artifact before
+            // reading, retiring, or replacing its generation.
             if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
-                derivation::supersede_active_derived_objects(&tx.conn, artifact_id)?;
+                derivation::lock_artifact_for_derivation(&tx.conn, artifact_id)?;
             }
+            derivation::validate_derivation_attempt(&tx.conn, &attempt)?;
+            let prev_inferred_link_ids =
+                if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
+                    derivation::supersede_active_inferred_derived_objects(&tx.conn, artifact_id)?
+                } else {
+                    Vec::new()
+                };
             derivation::insert_derivation_run(&tx.conn, &attempt.run)?;
 
             let mut derived_object_ids = Vec::with_capacity(attempt.objects.len());
+            let mut remapped_ids = std::collections::HashMap::<String, String>::new();
             for object_write in &attempt.objects {
-                derivation::insert_derived_object(&tx.conn, &object_write.object)?;
-                derived_object_ids.push(object_write.object.derived_object_id.clone());
+                let object = &object_write.object;
+                let resolved_id = derivation::resolve_derived_object(&tx.conn, object)?;
+                if resolved_id != object.derived_object_id {
+                    remapped_ids.insert(object.derived_object_id.clone(), resolved_id.clone());
+                }
+                derived_object_ids.push(resolved_id);
             }
 
-            for link in &attempt.archive_links {
-                derivation::insert_archive_link(&tx.conn, link)?;
+            let mut actually_superseded = std::collections::HashSet::<String>::new();
+            for superseded_id in &attempt.superseded_object_ids {
+                if derivation::supersede_derived_object_by_id(&tx.conn, superseded_id)? {
+                    actually_superseded.insert(superseded_id.clone());
+                }
             }
-            artifact_link::sync_reconcile_links_for_archive_links(
-                &tx.conn,
-                &attempt.archive_links,
-            )?;
+
+            for support in &attempt.supports {
+                let resolved_id = remapped_ids
+                    .get(&support.derived_object_id)
+                    .map(String::as_str)
+                    .unwrap_or(support.derived_object_id.as_str());
+                derivation::upsert_object_support(&tx.conn, support, resolved_id)?;
+            }
+
+            let mut resolved_links = Vec::with_capacity(attempt.archive_links.len());
+            for (link_idx, link) in attempt.archive_links.iter().enumerate() {
+                let source_object_id = remapped_ids
+                    .get(&link.source_object_id)
+                    .cloned()
+                    .unwrap_or_else(|| link.source_object_id.clone());
+                let target_object_id = remapped_ids
+                    .get(&link.target_object_id)
+                    .cloned()
+                    .unwrap_or_else(|| link.target_object_id.clone());
+                if source_object_id == target_object_id {
+                    continue;
+                }
+                if link.link_type == crate::storage::types::ArchiveLinkType::Supersedes
+                    && !actually_superseded.contains(&target_object_id)
+                {
+                    continue;
+                }
+                let mut resolved_link = link.clone();
+                resolved_link.source_object_id = source_object_id;
+                resolved_link.target_object_id = target_object_id;
+                let persisted_link_id = derivation::insert_archive_link(
+                    &tx.conn,
+                    &resolved_link,
+                    OriginKind::Inferred,
+                )?;
+                if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
+                    if resolved_link.link_type != crate::storage::types::ArchiveLinkType::Supersedes
+                    {
+                        let lsup_id = format!("lsup-{}-{link_idx}", attempt.run.derivation_run_id);
+                        derivation::upsert_inferred_link_support(
+                            &tx.conn,
+                            &lsup_id,
+                            &persisted_link_id,
+                            artifact_id,
+                            &attempt.run.derivation_run_id,
+                        )?;
+                    }
+                }
+                resolved_link.archive_link_id = persisted_link_id;
+                resolved_links.push(resolved_link);
+            }
+            derivation::retire_unsupported_inferred_links(&tx.conn, &prev_inferred_link_ids)?;
+            artifact_link::sync_reconcile_links_for_archive_links(&tx.conn, &resolved_links)?;
+
+            if let Some(embed_job) = attempt.embed_job.as_ref().and_then(|job| {
+                crate::storage::derivation_store::rewrite_embed_job_for_resolved_ids(
+                    job,
+                    &remapped_ids,
+                )
+            }) {
+                super::job::insert_job(&tx.conn, &embed_job)?;
+            }
+
+            if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
+                super::job::recompute_artifact_enrichment_status(&tx.conn, artifact_id)?;
+            }
 
             Ok(DerivationWriteResult {
                 derivation_run_id: attempt.run.derivation_run_id.clone(),
@@ -91,13 +168,15 @@ impl DerivedMetadataWriteStore for OracleDerivedMetadataStore {
                 Ok(result)
             }
             Err(error) => {
-                rollback_connection(
+                if let Err(rollback_err) = rollback_connection(
                     &tx.conn,
                     format!(
                         "failed derivation attempt {}",
                         attempt.run.derivation_run_id
                     ),
-                )?;
+                ) {
+                    log::error!("{rollback_err:#}");
+                }
                 Err(error)
             }
         }
@@ -106,38 +185,47 @@ impl DerivedMetadataWriteStore for OracleDerivedMetadataStore {
 
 impl EnrichmentStateStore for OracleDerivedMetadataStore {
     fn save_extraction_result(&self, result: &ArtifactExtractionResult) -> StorageResult<()> {
-        let conn = db::connect(&self.config)?;
-        conn.execute(
-            "MERGE INTO oa_artifact_extraction_result t
-             USING (
-                SELECT :1 AS extraction_result_id,
-                       :2 AS artifact_id,
-                       :3 AS job_id,
-                       :4 AS pipeline_name,
-                       :5 AS pipeline_version,
-                       :6 AS result_json
-                  FROM dual
-             ) s
-             ON (t.extraction_result_id = s.extraction_result_id)
-             WHEN MATCHED THEN UPDATE SET
-                 t.pipeline_name = s.pipeline_name,
-                 t.pipeline_version = s.pipeline_version,
-                 t.result_json = s.result_json
-             WHEN NOT MATCHED THEN INSERT
-                 (extraction_result_id, artifact_id, job_id, pipeline_name, pipeline_version, result_json)
-                 VALUES (s.extraction_result_id, s.artifact_id, s.job_id, s.pipeline_name, s.pipeline_version, s.result_json)",
-            &[
-                &result.extraction_result_id,
-                &result.artifact_id,
-                &result.job_id,
-                &result.pipeline_name,
-                &result.pipeline_version,
-                &serde_json::to_string(result).expect("extraction result serializable"),
-            ],
-        )
-        .map_err(|source| StorageError::ListArtifacts { source: Box::new(source) })?;
-        commit_connection(&conn, "save extraction result")?;
-        Ok(())
+        let result_json = serde_json::to_string(result).expect("extraction result serializable");
+        in_transaction(&self.config, "save extraction result", |conn| {
+            // Direct UPDATE/INSERT binds support CLOB payloads >4 KB (unlike MERGE SELECT FROM dual).
+            let update = || {
+                conn.execute(
+                    "UPDATE oa_artifact_extraction_result
+                     SET pipeline_name = :1, pipeline_version = :2, result_json = :3
+                     WHERE extraction_result_id = :4",
+                    &[
+                        &result.pipeline_name,
+                        &result.pipeline_version,
+                        &result_json,
+                        &result.extraction_result_id,
+                    ],
+                )
+            };
+            let map_error =
+                |source| derivation::derivation_db_error("save extraction result", source);
+            if update().map_err(map_error)?.rows_affected() == 0 {
+                match conn.execute(
+                    "INSERT INTO oa_artifact_extraction_result
+                     (extraction_result_id, artifact_id, job_id, pipeline_name, pipeline_version, result_json)
+                     VALUES (:1, :2, :3, :4, :5, :6)",
+                    &[
+                        &result.extraction_result_id,
+                        &result.artifact_id,
+                        &result.job_id,
+                        &result.pipeline_name,
+                        &result.pipeline_version,
+                        &result_json,
+                    ],
+                ) {
+                    Ok(_) => {}
+                    Err(source) if source.db_error_code() == Some(1) => {
+                        update().map_err(map_error)?;
+                    }
+                    Err(source) => return Err(map_error(source)),
+                }
+            }
+            Ok(())
+        })
     }
 
     fn load_extraction_result(
@@ -159,57 +247,60 @@ impl EnrichmentStateStore for OracleDerivedMetadataStore {
         &self,
         decisions: &[ReconciliationDecision],
     ) -> StorageResult<()> {
-        let conn = db::connect(&self.config)?;
-        for decision in decisions {
-            conn.execute(
-                "MERGE INTO oa_reconciliation_decision t
-                 USING (
-                    SELECT :1 AS reconciliation_decision_id,
-                           :2 AS artifact_id,
-                           :3 AS job_id,
-                           :4 AS extraction_result_id,
-                           :5 AS pipeline_name,
-                           :6 AS pipeline_version,
-                           :7 AS decision_kind,
-                           :8 AS target_kind,
-                           :9 AS target_key,
-                           :10 AS matched_object_id,
-                           :11 AS rationale,
-                           :12 AS decision_json
-                      FROM dual
-                 ) s
-                 ON (t.reconciliation_decision_id = s.reconciliation_decision_id)
-                 WHEN MATCHED THEN UPDATE SET
-                     t.rationale = s.rationale,
-                     t.decision_json = s.decision_json
-                 WHEN NOT MATCHED THEN INSERT
-                     (reconciliation_decision_id, artifact_id, job_id, extraction_result_id,
-                      pipeline_name, pipeline_version, decision_kind, target_kind, target_key, matched_object_id,
-                      rationale, decision_json)
-                     VALUES (s.reconciliation_decision_id, s.artifact_id, s.job_id, s.extraction_result_id,
-                             s.pipeline_name, s.pipeline_version, s.decision_kind,
-                             s.target_kind, s.target_key, s.matched_object_id, s.rationale,
-                             s.decision_json)",
-                &[
-                    &decision.reconciliation_decision_id,
-                    &decision.artifact_id,
-                    &decision.job_id,
-                    &decision.extraction_result_id,
-                    &decision.pipeline_name,
-                    &decision.pipeline_version,
-                    &serde_json::to_string(&decision.decision_kind)
-                        .expect("decision kind serializable"),
-                    &decision.target_kind,
-                    &decision.target_key,
-                    &decision.matched_object_id,
-                    &decision.rationale,
-                    &serde_json::to_string(decision).expect("decision serializable"),
-                ],
-            )
-            .map_err(|source| StorageError::ListArtifacts { source: Box::new(source) })?;
+        if decisions.is_empty() {
+            return Ok(());
         }
-        commit_connection(&conn, "save reconciliation decisions")?;
-        Ok(())
+        in_transaction(&self.config, "save reconciliation decisions", |conn| {
+            let map_error =
+                |source| derivation::derivation_db_error("save reconciliation decision", source);
+            for decision in decisions {
+                let decision_kind = serde_json::to_string(&decision.decision_kind)
+                    .expect("decision kind serializable");
+                let decision_json = serde_json::to_string(decision).expect("decision serializable");
+                let update = || {
+                    conn.execute(
+                        "UPDATE oa_reconciliation_decision
+                         SET rationale = :1, decision_json = :2
+                         WHERE reconciliation_decision_id = :3",
+                        &[
+                            &decision.rationale,
+                            &decision_json,
+                            &decision.reconciliation_decision_id,
+                        ],
+                    )
+                };
+                if update().map_err(map_error)?.rows_affected() == 0 {
+                    match conn.execute(
+                        "INSERT INTO oa_reconciliation_decision
+                         (reconciliation_decision_id, artifact_id, job_id, extraction_result_id,
+                          pipeline_name, pipeline_version, decision_kind, target_kind, target_key,
+                          matched_object_id, rationale, decision_json)
+                         VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12)",
+                        &[
+                            &decision.reconciliation_decision_id,
+                            &decision.artifact_id,
+                            &decision.job_id,
+                            &decision.extraction_result_id,
+                            &decision.pipeline_name,
+                            &decision.pipeline_version,
+                            &decision_kind,
+                            &decision.target_kind,
+                            &decision.target_key,
+                            &decision.matched_object_id,
+                            &decision.rationale,
+                            &decision_json,
+                        ],
+                    ) {
+                        Ok(_) => {}
+                        Err(source) if source.db_error_code() == Some(1) => {
+                            update().map_err(map_error)?;
+                        }
+                        Err(source) => return Err(map_error(source)),
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     fn load_reconciliation_decisions(
@@ -217,27 +308,21 @@ impl EnrichmentStateStore for OracleDerivedMetadataStore {
         extraction_result_id: &str,
     ) -> StorageResult<Vec<ReconciliationDecision>> {
         let conn = db::connect(&self.config)?;
-        let rows = conn
-            .query(
-                "SELECT decision_json
-                 FROM oa_reconciliation_decision
-                 WHERE extraction_result_id = :1
-                 ORDER BY reconciliation_decision_id",
-                &[&extraction_result_id],
-            )
-            .map_err(|source| StorageError::ListArtifacts {
-                source: Box::new(source),
-            })?;
+        let map_error =
+            |source| derivation::derivation_db_error("load reconciliation decisions", source);
+        let rows = read_statement(
+            &conn,
+            "SELECT decision_json
+             FROM oa_reconciliation_decision
+             WHERE extraction_result_id = :1
+             ORDER BY reconciliation_decision_id",
+        )
+        .and_then(|statement| statement.query(&[&extraction_result_id]))
+        .map_err(map_error)?;
         let mut decisions = Vec::new();
         for row_result in rows {
-            let row = row_result.map_err(|source| StorageError::ListArtifacts {
-                source: Box::new(source),
-            })?;
-            let decision_json =
-                row.get::<_, String>(0)
-                    .map_err(|source| StorageError::ListArtifacts {
-                        source: Box::new(source),
-                    })?;
+            let row = row_result.map_err(map_error)?;
+            let decision_json = row.get::<String>(0).map_err(map_error)?;
             decisions.push(deserialize_json(
                 &decision_json,
                 format!(

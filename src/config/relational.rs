@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::env::{
-    default_local_archive_root, optional_duration_env_ms, optional_path_env, positive_u32_env,
+    default_local_archive_root, optional_duration_env_ms, optional_path_env, optional_trimmed_env,
+    positive_u32_env,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,8 @@ pub struct OracleConfig {
     pub connect_string: String,
     pub username: String,
     pub password: String,
+    pub wallet_location: Option<PathBuf>,
+    pub wallet_password: Option<String>,
     pub call_timeout: Option<Duration>,
     pub pool: ConnectionPoolConfig,
 }
@@ -106,10 +109,17 @@ impl OracleConfig {
                 key: "OA_ORACLE_PASSWORD",
             })?;
 
+        let wallet_location = match optional_path_env("OA_ORACLE_WALLET_LOCATION")? {
+            Some(path) => Some(path),
+            None => optional_path_env("TNS_ADMIN")?,
+        };
+
         Ok(Self {
             connect_string,
             username,
             password,
+            wallet_location,
+            wallet_password: optional_trimmed_env("OA_ORACLE_WALLET_PASSWORD"),
             call_timeout: optional_duration_env_ms("OA_ORACLE_CALL_TIMEOUT_MS")?,
             pool: ConnectionPoolConfig::from_env()?,
         })

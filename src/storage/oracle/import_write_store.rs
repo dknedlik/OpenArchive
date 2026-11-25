@@ -176,7 +176,6 @@ impl ImportWriteStore for OracleImportWriteStore {
                             operation: format!("failed imported note links for {artifact_id}"),
                             source: Box::new(source),
                         })?;
-                    count_failed += 1;
                     artifact_errors.push(format!("artifact {}: {error:#}", artifact_id));
                 }
             }
@@ -194,7 +193,6 @@ impl ImportWriteStore for OracleImportWriteStore {
                             operation: format!("failed structural links for {artifact_id}"),
                             source: Box::new(source),
                         })?;
-                    count_failed += 1;
                     artifact_errors.push(format!(
                         "artifact {} structural links: {error:#}",
                         artifact_id
@@ -203,7 +201,7 @@ impl ImportWriteStore for OracleImportWriteStore {
             }
         }
 
-        let import_status = if count_failed == 0 {
+        let import_status = if count_failed == 0 && artifact_errors.is_empty() {
             ImportStatus::Completed
         } else if count_imported == 0 {
             ImportStatus::Failed
@@ -257,7 +255,7 @@ impl ImportWriteStore for OracleImportWriteStore {
 }
 
 fn finalize_import(
-    conn: &oracle::Connection,
+    conn: &oracledb::Connection,
     import_id: &str,
     count_imported: i64,
     count_failed: i64,

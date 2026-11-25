@@ -98,6 +98,7 @@ fn vector_store_label(config: &AppConfig) -> String {
     match &config.vector_store {
         VectorStoreConfig::Disabled => "disabled".to_string(),
         VectorStoreConfig::PostgresPgVector => "postgres_pgvector".to_string(),
+        VectorStoreConfig::OracleNative => "oracle".to_string(),
         VectorStoreConfig::Qdrant(qdrant) => format!("qdrant {}", qdrant.url),
     }
 }

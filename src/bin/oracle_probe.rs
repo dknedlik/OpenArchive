@@ -10,14 +10,14 @@ fn main() -> Result<()> {
     println!("probe:config");
     let conn = db::connect(&config)?;
     println!("probe:connected");
-    let (connected, service_name): (i32, String) = conn
-        .query_row_as(
+    let row = conn
+        .query_row(
             "select 1 as connected, sys_context('USERENV', 'SERVICE_NAME') as service_name from dual",
             &[],
         )
         .context("connected, but test query failed")?;
-    println!("connected={connected}");
-    println!("service_name={service_name}");
+    println!("connected={}", row.get::<i32>(0)?);
+    println!("service_name={}", row.get::<String>(1)?);
     println!("connect_string={}", config.connect_string);
     Ok(())
 }

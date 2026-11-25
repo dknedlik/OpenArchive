@@ -19,23 +19,24 @@ impl OracleOperatorStore {
 impl OperatorStore for OracleOperatorStore {
     fn load_archive_status(&self) -> crate::error::StorageResult<ArchiveStatusSnapshot> {
         let conn = db::connect(&self.config)?;
-        let (artifact_count,) = conn
-            .query_row_as::<(i64,)>("SELECT COUNT(*) FROM oa_artifact", &[])
+        let artifact_count = super::read_statement(&conn, "SELECT COUNT(*) FROM oa_artifact")
+            .and_then(|statement| statement.query_row(&[]))
+            .and_then(|row| row.get::<i64>(0))
             .map_err(|source| StorageError::ListArtifacts {
                 source: Box::new(source),
             })?;
 
-        let source_rows = conn
-            .query(
-                "SELECT source_type, COUNT(*) \
-                 FROM oa_artifact \
-                 GROUP BY source_type \
-                 ORDER BY source_type",
-                &[],
-            )
-            .map_err(|source| StorageError::ListArtifacts {
-                source: Box::new(source),
-            })?;
+        let source_rows = super::read_statement(
+            &conn,
+            "SELECT source_type, COUNT(*) \
+             FROM oa_artifact \
+             GROUP BY source_type \
+             ORDER BY source_type",
+        )
+        .and_then(|statement| statement.query(&[]))
+        .map_err(|source| StorageError::ListArtifacts {
+            source: Box::new(source),
+        })?;
         let mut artifacts_by_source = Vec::new();
         for row_result in source_rows {
             let row = row_result.map_err(|source| StorageError::ListArtifacts {
@@ -59,17 +60,17 @@ impl OperatorStore for OracleOperatorStore {
             });
         }
 
-        let enrichment_rows = conn
-            .query(
-                "SELECT enrichment_status, COUNT(*) \
-                 FROM oa_artifact \
-                 GROUP BY enrichment_status \
-                 ORDER BY enrichment_status",
-                &[],
-            )
-            .map_err(|source| StorageError::ListArtifacts {
-                source: Box::new(source),
-            })?;
+        let enrichment_rows = super::read_statement(
+            &conn,
+            "SELECT enrichment_status, COUNT(*) \
+             FROM oa_artifact \
+             GROUP BY enrichment_status \
+             ORDER BY enrichment_status",
+        )
+        .and_then(|statement| statement.query(&[]))
+        .map_err(|source| StorageError::ListArtifacts {
+            source: Box::new(source),
+        })?;
         let mut artifacts_by_enrichment_status = Vec::new();
         for row_result in enrichment_rows {
             let row = row_result.map_err(|source| StorageError::ListArtifacts {
@@ -96,17 +97,17 @@ impl OperatorStore for OracleOperatorStore {
             });
         }
 
-        let job_rows = conn
-            .query(
-                "SELECT job_status, COUNT(*) \
-                 FROM oa_enrichment_job \
-                 GROUP BY job_status \
-                 ORDER BY job_status",
-                &[],
-            )
-            .map_err(|source| StorageError::ListArtifacts {
-                source: Box::new(source),
-            })?;
+        let job_rows = super::read_statement(
+            &conn,
+            "SELECT job_status, COUNT(*) \
+             FROM oa_enrichment_job \
+             GROUP BY job_status \
+             ORDER BY job_status",
+        )
+        .and_then(|statement| statement.query(&[]))
+        .map_err(|source| StorageError::ListArtifacts {
+            source: Box::new(source),
+        })?;
         let mut jobs_by_status = Vec::new();
         for row_result in job_rows {
             let row = row_result.map_err(|source| StorageError::ListArtifacts {

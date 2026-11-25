@@ -7,7 +7,7 @@
 //! ## Transaction model
 //!
 //! `StorageTx` is the opaque transaction handle passed through all granular
-//! store methods. The Oracle implementation wraps `oracle::Connection` as its
+//! store methods. The Oracle implementation wraps `oracledb::Connection` as its
 //! concrete `Tx` type. This keeps Oracle out of the domain layer while still
 //! letting the granular methods share one live transaction.
 //!
@@ -55,7 +55,8 @@ pub use job_store::{EnrichmentJobLifecycleStore, EnrichmentJobStore};
 pub use operator_store::OperatorStore;
 pub use oracle::{
     OracleArchiveRetrievalStore, OracleArtifactReadStore, OracleDerivedMetadataStore,
-    OracleEnrichmentJobStore, OracleImportWriteStore, OracleOperatorStore,
+    OracleDerivedObjectEmbeddingStore, OracleEnrichmentJobStore, OracleImportWriteStore,
+    OracleOperatorStore, OracleRetrievalReadStore, OracleReviewStore, OracleWritebackStore,
 };
 pub use postgres::{
     PostgresArchiveRetrievalStore, PostgresArtifactReadStore, PostgresDerivedMetadataStore,
@@ -115,7 +116,7 @@ use crate::error::StorageResult;
 
 /// Opaque transaction/session handle passed through all granular store methods.
 ///
-/// The Oracle implementation satisfies this trait using `oracle::Connection`
+/// The Oracle implementation satisfies this trait using `oracledb::Connection`
 /// (which carries the implicit transaction). Commit/rollback decisions stay
 /// in `ImportWriteStore::write_import`, not in the granular trait methods.
 pub trait StorageTx {

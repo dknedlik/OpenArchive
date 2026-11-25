@@ -1,6 +1,6 @@
 use crate::config::OracleConfig;
 use crate::db;
-use crate::error::{StorageError, StorageResult};
+use crate::error::StorageResult;
 use crate::storage::ArtifactReadStore;
 
 use super::artifact;
@@ -23,26 +23,22 @@ impl ArtifactReadStore for OracleArtifactReadStore {
 
     fn list_artifacts_filtered(
         &self,
-        _filters: &crate::storage::types::ArtifactListFilters,
-        _limit: usize,
-        _offset: usize,
+        filters: &crate::storage::types::ArtifactListFilters,
+        limit: usize,
+        offset: usize,
     ) -> StorageResult<Vec<crate::storage::types::ArtifactListItem>> {
-        Err(StorageError::UnsupportedOperation {
-            store: "oracle",
-            operation: "list_artifacts_filtered",
-        })
+        let conn = db::connect(&self.config)?;
+        artifact::list_artifacts_filtered(&conn, filters, limit, offset)
     }
 
     fn get_timeline(
         &self,
-        _filters: &crate::storage::types::TimelineFilters,
-        _limit: usize,
-        _offset: usize,
+        filters: &crate::storage::types::TimelineFilters,
+        limit: usize,
+        offset: usize,
     ) -> StorageResult<Vec<crate::storage::types::TimelineEntry>> {
-        Err(StorageError::UnsupportedOperation {
-            store: "oracle",
-            operation: "get_timeline",
-        })
+        let conn = db::connect(&self.config)?;
+        artifact::get_timeline(&conn, filters, limit, offset)
     }
 
     fn load_artifact_for_enrichment(

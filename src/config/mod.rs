@@ -131,7 +131,16 @@ impl AppConfig {
     }
 
     fn merge_from_file_and_env(file: ConfigFile, secret_store: &SecretStore) -> ConfigResult<Self> {
-        let relational_store = if Self::has_relational_store_env_override() {
+        let relational_store = if std::env::var("OA_RELATIONAL_STORE").is_ok() {
+            RelationalStoreConfig::from_env()?
+        } else if file
+            .database
+            .as_ref()
+            .and_then(|db| db.store.as_deref())
+            .is_some()
+        {
+            Self::relational_store_from_file_or_env(file.database)?
+        } else if Self::has_relational_store_env_override() {
             RelationalStoreConfig::from_env()?
         } else {
             Self::relational_store_from_file_or_env(file.database)?
@@ -224,21 +233,23 @@ impl AppConfig {
         if let Some(db) = file {
             match db.store.as_deref() {
                 Some("sqlite") => {
-                    let path = match db.path {
-                        Some(p) => expand_home_path(&p)?,
-                        None => default_local_archive_root()?.join("open_archive.db"),
-                    };
-                    Ok(RelationalStoreConfig::Sqlite(SqliteConfig {
-                        path,
-                        busy_timeout: Duration::from_secs(30),
-                    }))
+                    if std::env::var("OA_SQLITE_PATH").is_ok() {
+                        Ok(RelationalStoreConfig::Sqlite(SqliteConfig::from_env()?))
+                    } else {
+                        let path = match db.path {
+                            Some(p) => expand_home_path(&p)?,
+                            None => default_local_archive_root()?.join("open_archive.db"),
+                        };
+                        Ok(RelationalStoreConfig::Sqlite(SqliteConfig {
+                            path,
+                            busy_timeout: Duration::from_secs(30),
+                        }))
+                    }
                 }
-                Some("postgres") => Err(ConfigError::MissingEnv {
-                    key: "OA_POSTGRES_URL",
-                }),
-                Some("oracle") => Err(ConfigError::MissingEnv {
-                    key: "OA_ORACLE_CONNECT_STRING",
-                }),
+                Some("postgres") => {
+                    Ok(RelationalStoreConfig::Postgres(PostgresConfig::from_env()?))
+                }
+                Some("oracle") => Ok(RelationalStoreConfig::Oracle(OracleConfig::from_env()?)),
                 Some(other) => Err(ConfigError::InvalidEnumEnv {
                     key: "database.store",
                     value: other.to_string(),
@@ -297,6 +308,8 @@ impl AppConfig {
         if let Some(vs) = file {
             match vs.store.as_deref() {
                 Some("disabled") => Ok(VectorStoreConfig::Disabled),
+                Some("postgres") => Ok(VectorStoreConfig::PostgresPgVector),
+                Some("oracle") => Ok(VectorStoreConfig::OracleNative),
                 Some("qdrant") => {
                     let url = vs
                         .url
@@ -323,16 +336,18 @@ impl AppConfig {
                 Some(other) => Err(ConfigError::InvalidEnumEnv {
                     key: "vector_store.store",
                     value: other.to_string(),
-                    expected: "disabled, qdrant",
+                    expected: "disabled, postgres, oracle, qdrant",
                 }),
                 None => match relational_store {
                     RelationalStoreConfig::Postgres(_) => Ok(VectorStoreConfig::PostgresPgVector),
+                    RelationalStoreConfig::Oracle(_) => Ok(VectorStoreConfig::OracleNative),
                     _ => Self::default_qdrant_config(),
                 },
             }
         } else {
             match relational_store {
                 RelationalStoreConfig::Postgres(_) => Ok(VectorStoreConfig::PostgresPgVector),
+                RelationalStoreConfig::Oracle(_) => Ok(VectorStoreConfig::OracleNative),
                 _ => Self::default_qdrant_config(),
             }
         }
@@ -494,6 +509,7 @@ impl AppConfig {
                     match &self.vector_store {
                         VectorStoreConfig::Disabled => "disabled",
                         VectorStoreConfig::PostgresPgVector => "postgres",
+                        VectorStoreConfig::OracleNative => "oracle",
                         VectorStoreConfig::Qdrant(_) => "qdrant",
                     }
                     .to_string(),

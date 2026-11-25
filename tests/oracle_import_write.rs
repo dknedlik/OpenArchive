@@ -131,11 +131,11 @@ impl ProviderHarness for OracleHarness {
     fn fetch_import_record(&self, import_id: &str) -> ImportRecord {
         let conn = open_archive::db::connect(&self.0).expect("connect");
         let row = conn
-            .query_row_as::<(String, i64, i64, String)>(
+            .query_row(
                 "SELECT import_status, conversation_count_imported, conversation_count_failed, payload_object_id \
                  FROM oa_import WHERE import_id = :1",
                 &[&import_id],
-            )
+            ).and_then(|row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?, row.get::<i64>(2)?, row.get::<String>(3)?, )))
             .expect("import row should exist");
         ImportRecord {
             status: row.0,
@@ -151,62 +151,61 @@ impl ProviderHarness for OracleHarness {
 
     fn count_payload_objects_by_sha256(&self, payload_sha256: &str) -> i64 {
         let conn = open_archive::db::connect(&self.0).expect("connect");
-        conn.query_row_as::<(i64,)>(
+        conn.query_row(
             "SELECT COUNT(*) FROM oa_object_ref WHERE sha256 = :1 AND object_kind = 'import_payload'",
             &[&payload_sha256],
-        )
+        ).and_then(|row| row.get::<i64>(0))
         .expect("payload count query")
-        .0
     }
 
     fn count_artifacts_by_import_id(&self, import_id: &str) -> i64 {
         let conn = open_archive::db::connect(&self.0).expect("connect");
-        conn.query_row_as::<(i64,)>(
+        conn.query_row_named(
             "SELECT COUNT(*) FROM oa_artifact WHERE import_id = :1 OR artifact_id = :1",
-            &[&import_id],
+            &[("1", &import_id)],
         )
+        .and_then(|row| row.get::<i64>(0))
         .expect("artifact count query")
-        .0
     }
 
     fn count_artifacts_by_source_hash(&self, source_conversation_hash: &str) -> i64 {
         let conn = open_archive::db::connect(&self.0).expect("connect");
-        conn.query_row_as::<(i64,)>(
+        conn.query_row(
             "SELECT COUNT(*) FROM oa_artifact WHERE source_conversation_hash = :1",
             &[&source_conversation_hash],
         )
+        .and_then(|row| row.get::<i64>(0))
         .expect("artifact hash count query")
-        .0
     }
 
     fn count_segments_by_artifact_id(&self, artifact_id: &str) -> i64 {
         let conn = open_archive::db::connect(&self.0).expect("connect");
-        conn.query_row_as::<(i64,)>(
+        conn.query_row(
             "SELECT COUNT(*) FROM oa_segment WHERE artifact_id = :1",
             &[&artifact_id],
         )
+        .and_then(|row| row.get::<i64>(0))
         .expect("segment count query")
-        .0
     }
 
     fn count_participants_by_artifact_id(&self, artifact_id: &str) -> i64 {
         let conn = open_archive::db::connect(&self.0).expect("connect");
-        conn.query_row_as::<(i64,)>(
+        conn.query_row(
             "SELECT COUNT(*) FROM oa_conversation_participant WHERE artifact_id = :1",
             &[&artifact_id],
         )
+        .and_then(|row| row.get::<i64>(0))
         .expect("participant count query")
-        .0
     }
 
     fn count_jobs_by_artifact_id(&self, artifact_id: &str) -> i64 {
         let conn = open_archive::db::connect(&self.0).expect("connect");
-        conn.query_row_as::<(i64,)>(
+        conn.query_row(
             "SELECT COUNT(*) FROM oa_enrichment_job WHERE artifact_id = :1",
             &[&artifact_id],
         )
+        .and_then(|row| row.get::<i64>(0))
         .expect("job count query")
-        .0
     }
 }
 

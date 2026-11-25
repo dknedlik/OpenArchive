@@ -12,6 +12,7 @@ use super::relational::RelationalStoreConfig;
 pub enum VectorStoreConfig {
     Disabled,
     PostgresPgVector,
+    OracleNative,
     Qdrant(Box<QdrantConfig>),
 }
 
@@ -21,16 +22,17 @@ impl VectorStoreConfig {
             std::env::var("OA_VECTOR_STORE").unwrap_or_else(|_| match relational_store {
                 RelationalStoreConfig::Postgres(_) => "postgres".to_string(),
                 RelationalStoreConfig::Sqlite(_) => "qdrant".to_string(),
-                RelationalStoreConfig::Oracle(_) => "disabled".to_string(),
+                RelationalStoreConfig::Oracle(_) => "oracle".to_string(),
             });
         match provider.as_str() {
             "disabled" => Ok(Self::Disabled),
             "postgres" => Ok(Self::PostgresPgVector),
+            "oracle" => Ok(Self::OracleNative),
             "qdrant" => Ok(Self::Qdrant(Box::new(QdrantConfig::from_env()?))),
             _ => Err(ConfigError::InvalidEnumEnv {
                 key: "OA_VECTOR_STORE",
                 value: provider,
-                expected: "disabled, postgres, qdrant",
+                expected: "disabled, postgres, oracle, qdrant",
             }),
         }
     }

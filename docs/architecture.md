@@ -33,10 +33,9 @@ Optional provider paths:
 
 - bundled Qdrant binary in installer artifacts, with release-download fallback
   for source builds
-- Postgres as alternate relational backend
+- Postgres as alternate relational backend (with pgvector)
+- Oracle ADB 26ai as a cloud relational + native `VECTOR` backend via the pure-Rust `oracledb` thin driver (mTLS wallet support, no Oracle Instant Client required)
 - S3-compatible object storage instead of local filesystem storage
-- Oracle as a legacy relational provider that still exists in the codebase but
-  is no longer the mainline contributor path
 
 ## Transport Surfaces
 
@@ -157,7 +156,7 @@ Rules:
 Current provider families:
 
 - relational storage: SQLite, Postgres, Oracle
-- vector storage: Qdrant, Postgres pgvector, disabled
+- vector storage: Qdrant, Postgres pgvector, Oracle native `VECTOR`, disabled
 - object storage: local filesystem, S3-compatible
 - inference: stub, OpenAI, Gemini, Anthropic, Grok
 - embeddings: disabled, stub, Gemini, OpenAI

@@ -144,10 +144,10 @@ independent read-only architecture review) and govern all phases below.
   - Update `docs/domain-model.md` to match shipped Phase 1 model.
 
 ### Phase 2 — Oracle ADB 26ai Parity
-- [ ] **2A. Driver evaluation**: evaluate keeping `oracle = "0.6"` (ODPI-C) vs. migrating to a pure-Rust thin Oracle driver (`oracledb` or current equivalent).
-- [ ] **2B. Oracle 26ai baseline DDL**: align `sql/oracle/migrations/` to finalized Phase 1 schema using native `VECTOR`, `JSON` (OSON), Oracle Text lexical indexing, and function-based conditional unique indexes (`WHERE invalidated_at IS NULL` equivalent).
-- [ ] **2C. Implement missing Oracle stores**: `OracleRetrievalReadStore`, `OracleWritebackStore`, `OracleDerivedObjectEmbeddingStore` (native `VECTOR`, no Qdrant needed in prod), and wire them in `src/bootstrap.rs`.
-- [ ] **2D. Live Oracle ADB verification**: run shared storage contract tests and smoke imports/writebacks/searches against the real Oracle ADB 26ai instance.
+- [x] **2A. Driver evaluation**: evaluated `oracle = "0.6"` (ODPI-C) vs. Oracle's official pure-Rust thin driver `oracledb = "=26.0.0-beta.6"` via live spike against ADB 26ai (`23.26.4.1.0`); locked pinned `oracledb = "=26.0.0-beta.6"` (synchronous API, zero Instant Client, verified mTLS `ewallet.pem`, pooling, call timeouts, native `VECTOR` + `VECTOR_DISTANCE`, `JSON`, >4KB `CLOB`, `RETURNING INTO`, `MERGE`, `SKIP LOCKED`, and Oracle Text `CONTEXT`/`CTX_DDL`).
+- [x] **2B. Oracle 26ai baseline DDL**: replaced legacy `V001`–`V014` with clean `sql/oracle/migrations/V001__current_schema.sql` aligned to the finalized Phase 1 schema, using native `VECTOR(*, FLOAT32)`, `oa_object_support` / `oa_link_support`, virtual `candidate_key`, function-based conditional unique indexes (active links, single-pointer `Supersedes` target, active global entity key), and `oa_memory_writeback_lock`.
+- [x] **2C. Implement missing Oracle stores**: implemented `OracleWritebackStore`, `OracleDerivedObjectEmbeddingStore` (native 26ai `VECTOR`, `VectorStoreConfig::OracleNative` default for Oracle), `OracleReviewStore`, and `OracleRetrievalReadStore` (all 6 read traits + native `VECTOR_DISTANCE(..., COSINE)`), ported all existing Oracle stores/driver/config/migrations to `oracledb`, removed Instant Client from `Dockerfile`/`Makefile`, and wired the full Oracle V2 stack in `src/bootstrap.rs`.
+- [x] **2D. Live Oracle ADB verification**: passed full `make verify` (296/296) and all 32 Oracle integration tests (`make test-oracle-integration`, including 13 V2 data-model contract tests + >4 KB CLOB & native vector regressions) plus live CLI `oracle-check`/`migrate`/`migrate-check`/`status`/`doctor` over mTLS against remote OCI ADB 26ai (`cleanengine_low`, `23.26.4.1.0`) in an isolated `OPEN_ARCHIVE` schema.
 
 ### Phase 3 — Enrichment Pipeline & Retrieval Quality
 - [ ] **3A. Single-pass structured extraction**: collapse Stage 1 (judgment) + Stage 2 (schema formatting) in `src/processor/extraction_pipeline.rs` into one native structured-output call; add explicit truncation / `MAX_TOKENS` failure handling in provider clients (including Gemini) and enable native Gemini Batch extraction.
@@ -164,14 +164,14 @@ independent read-only architecture review) and govern all phases below.
 
 | Capability / Store Trait | SQLite (Local) | Postgres | Oracle ADB 26ai |
 |---|---|---|---|
-| `ImportWriteStore` / `ArtifactReadStore` | V1 Done | V1 Done | V1 Done |
-| `EnrichmentJobLifecycleStore` (+ `ObjectReconcile`) | V2 Done | V2 Done | Phase 2 |
-| `DerivedMetadataWriteStore` (3-node + `oa_object_support`) | V2 Done | V2 Done | Phase 2 |
-| `ArchiveSearchReadStore` / `ArtifactDetailReadStore` (unified) | V2 Done | V2 Done | Phase 2 |
-| `DerivedObjectSearchStore` / `CrossArtifactReadStore` | V2 Done | V2 Done | Phase 2 |
-| `WritebackStore` (atomic live writeback + gating) | V2 Done | V2 Done | Phase 2 |
-| `ReviewStore` | V1 Done | V1 Done | Phase 2 |
-| Vector Embeddings (`DerivedObjectEmbeddingStore`) | Qdrant (V2 Done) | pgvector (V2 Done) | Native `VECTOR` (Phase 2) |
+| `ImportWriteStore` / `ArtifactReadStore` | V1 Done | V1 Done | V2 Done |
+| `EnrichmentJobLifecycleStore` (+ `ObjectReconcile`) | V2 Done | V2 Done | V2 Done |
+| `DerivedMetadataWriteStore` (3-node + `oa_object_support`) | V2 Done | V2 Done | V2 Done |
+| `ArchiveSearchReadStore` / `ArtifactDetailReadStore` (unified) | V2 Done | V2 Done | V2 Done |
+| `DerivedObjectSearchStore` / `CrossArtifactReadStore` | V2 Done | V2 Done | V2 Done |
+| `WritebackStore` (atomic live writeback + gating) | V2 Done | V2 Done | V2 Done |
+| `ReviewStore` | V1 Done | V1 Done | V2 Done |
+| Vector Embeddings (`DerivedObjectEmbeddingStore`) | Qdrant (V2 Done) | pgvector (V2 Done) | Native `VECTOR` (V2 Done) |
 
 ---
 

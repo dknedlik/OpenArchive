@@ -1,5 +1,4 @@
 COMPOSE := docker compose
-ORACLE_RUNTIME_BASE_IMAGE := open_archive-oracle-runtime:23.26.1
 UNAME_M := $(shell uname -m)
 
 ifeq ($(UNAME_M),arm64)
@@ -19,24 +18,18 @@ endif
 COMPOSE_PROFILES ?= $(DB_PROFILE)
 COMPOSE_RUN = $(if $(COMPOSE_PROFILES),COMPOSE_PROFILES=$(COMPOSE_PROFILES) )OA_ORACLE_IMAGE=$(ORACLE_DB_IMAGE) $(COMPOSE)
 
-.PHONY: ensure-runtime-base build-runtime-base reset-oracle-db up up-ollama up-oracle-db up-qdrant down logs ps rebuild migrate shell status verify install-qdrant test-postgres-integration test-oracle-integration
+.PHONY: reset-oracle-db up up-ollama up-oracle-db up-qdrant down logs ps rebuild migrate shell status verify install-qdrant test-postgres-integration test-oracle-integration
 
-ensure-runtime-base:
-	@docker image inspect $(ORACLE_RUNTIME_BASE_IMAGE) >/dev/null 2>&1 || $(MAKE) build-runtime-base
-
-build-runtime-base:
-	docker build -f docker/oracle-runtime-base.Dockerfile -t $(ORACLE_RUNTIME_BASE_IMAGE) .
-
-up: ensure-runtime-base
+up:
 	$(COMPOSE_RUN) up --build
 
-up-ollama: ensure-runtime-base
+up-ollama:
 	COMPOSE_PROFILES=$(DB_PROFILE),ollama OA_ORACLE_IMAGE=$(ORACLE_DB_IMAGE) $(COMPOSE) up --build
 
 up-qdrant:
 	COMPOSE_PROFILES=qdrant $(COMPOSE) up -d qdrant
 
-up-oracle-db: ensure-runtime-base
+up-oracle-db:
 	COMPOSE_PROFILES=oracle OA_ORACLE_IMAGE=$(ORACLE_DB_IMAGE) $(COMPOSE) up --build
 
 reset-oracle-db:
@@ -52,7 +45,7 @@ logs:
 ps:
 	$(COMPOSE_RUN) ps
 
-rebuild: build-runtime-base
+rebuild:
 	$(COMPOSE_RUN) build --no-cache app
 
 migrate:
@@ -87,3 +80,5 @@ test-oracle-integration:
 	OA_ORACLE_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test oracle_enrichment_job -- --ignored
 	OA_ORACLE_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test oracle_enrichment_execution -- --ignored
 	OA_ORACLE_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test oracle_derived_metadata -- --ignored
+	OA_ORACLE_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test oracle_phase2_stores -- --ignored
+	OA_ORACLE_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test oracle_v2_data_model_contracts -- --ignored

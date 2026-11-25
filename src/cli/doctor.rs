@@ -119,6 +119,7 @@ pub(crate) fn doctor_command() -> anyhow::Result<()> {
     let qdrant_status = match &runtime_config.vector_store {
         VectorStoreConfig::Disabled => Ok("disabled".to_string()),
         VectorStoreConfig::PostgresPgVector => Ok("postgres pgvector".to_string()),
+        VectorStoreConfig::OracleNative => Ok("oracle native".to_string()),
         VectorStoreConfig::Qdrant(_) => {
             open_archive::qdrant_sidecar::ensure_managed_qdrant(&mut runtime_config)
                 .map(|_| match &runtime_config.vector_store {

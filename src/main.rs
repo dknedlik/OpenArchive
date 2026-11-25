@@ -109,14 +109,14 @@ fn oracle_check() -> Result<(), anyhow::Error> {
         .context("failed to resolve Oracle database configuration")?;
     let conn = open_archive::db::connect(config).context("failed to connect to Oracle")?;
     let row = conn
-        .query_row_as::<(i32, String)>(
+        .query_row(
             "select 1 as connected, sys_context('USERENV', 'SERVICE_NAME') as service_name from dual",
             &[],
         )
         .context("connected, but test query failed")?;
 
-    println!("connected={}", row.0);
-    println!("service_name={}", row.1);
+    println!("connected={}", row.get::<i32>(0)?);
+    println!("service_name={}", row.get::<String>(1)?);
     println!("username={}", config.username);
     println!("connect_string={}", config.connect_string);
     Ok(())
@@ -276,7 +276,7 @@ fn mcp_command() -> Result<(), anyhow::Error> {
         || runtime.services.app.context_pack.is_none()
     {
         anyhow::bail!(
-            "configured provider does not support MCP retrieval tools; use sqlite or postgres"
+            "configured provider does not support MCP retrieval tools; use sqlite, postgres, or oracle"
         );
     }
     open_archive::mcp::run_stdio_server(runtime.services.app).context("MCP server error")?;

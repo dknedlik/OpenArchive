@@ -1,4 +1,4 @@
-use oracle::Connection;
+use oracledb::{Connection, Cursor, ToDbValue};
 
 use crate::error::{StorageError, StorageResult};
 use crate::storage::types::{
@@ -8,6 +8,8 @@ use crate::storage::types::{
     ImportedNoteTagSourceKind, NewImportedNoteAlias, NewImportedNoteLink, NewImportedNoteProperty,
     NewImportedNoteTag,
 };
+
+use super::read_statement;
 
 pub fn insert_imported_note_property(
     conn: &Connection,
@@ -124,17 +126,14 @@ pub fn load_imported_note_metadata(
     artifact_id: &str,
     note_path: Option<String>,
 ) -> StorageResult<ImportedNoteMetadata> {
-    let property_rows = conn
-        .query(
-            "SELECT property_key, value_kind, value_text, value_json \
+    let property_rows = query_note_rows(
+        conn,
+        "SELECT property_key, value_kind, value_text, value_json \
              FROM oa_artifact_note_property \
              WHERE artifact_id = :1 \
              ORDER BY sequence_no ASC, artifact_note_property_id ASC",
-            &[&artifact_id],
-        )
-        .map_err(|source| StorageError::ListArtifacts {
-            source: Box::new(source),
-        })?;
+        &[&artifact_id],
+    )?;
     let mut properties = Vec::new();
     for row_result in property_rows {
         let row = row_result.map_err(|source| StorageError::ListArtifacts {
@@ -166,17 +165,14 @@ pub fn load_imported_note_metadata(
         });
     }
 
-    let tag_rows = conn
-        .query(
-            "SELECT raw_tag, normalized_tag, tag_path, source_kind \
+    let tag_rows = query_note_rows(
+        conn,
+        "SELECT raw_tag, normalized_tag, tag_path, source_kind \
              FROM oa_artifact_note_tag \
              WHERE artifact_id = :1 \
              ORDER BY sequence_no ASC, artifact_note_tag_id ASC",
-            &[&artifact_id],
-        )
-        .map_err(|source| StorageError::ListArtifacts {
-            source: Box::new(source),
-        })?;
+        &[&artifact_id],
+    )?;
     let mut tags = Vec::new();
     for row_result in tag_rows {
         let row = row_result.map_err(|source| StorageError::ListArtifacts {
@@ -203,17 +199,14 @@ pub fn load_imported_note_metadata(
         });
     }
 
-    let alias_rows = conn
-        .query(
-            "SELECT alias_text, normalized_alias \
+    let alias_rows = query_note_rows(
+        conn,
+        "SELECT alias_text, normalized_alias \
              FROM oa_artifact_note_alias \
              WHERE artifact_id = :1 \
              ORDER BY sequence_no ASC, artifact_note_alias_id ASC",
-            &[&artifact_id],
-        )
-        .map_err(|source| StorageError::ListArtifacts {
-            source: Box::new(source),
-        })?;
+        &[&artifact_id],
+    )?;
     let mut aliases = Vec::new();
     for row_result in alias_rows {
         let row = row_result.map_err(|source| StorageError::ListArtifacts {
@@ -273,13 +266,9 @@ pub fn load_inbound_note_links(
 fn load_note_links(
     conn: &Connection,
     sql: &str,
-    params: &[&dyn oracle::sql_type::ToSql],
+    params: &[&dyn ToDbValue],
 ) -> StorageResult<Vec<ImportedNoteLinkRecord>> {
-    let rows = conn
-        .query(sql, params)
-        .map_err(|source| StorageError::ListArtifacts {
-            source: Box::new(source),
-        })?;
+    let rows = query_note_rows(conn, sql, params)?;
     let mut links = Vec::new();
     for row_result in rows {
         let row = row_result.map_err(|source| StorageError::ListArtifacts {
@@ -349,4 +338,16 @@ fn load_note_links(
     }
 
     Ok(links)
+}
+
+fn query_note_rows(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn ToDbValue],
+) -> StorageResult<Cursor> {
+    read_statement(conn, sql)
+        .and_then(|statement| statement.query(params))
+        .map_err(|source| StorageError::ListArtifacts {
+            source: Box::new(source),
+        })
 }

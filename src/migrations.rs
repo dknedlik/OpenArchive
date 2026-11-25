@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, OracleConfig, PostgresConfig, RelationalStoreConfig, SqliteConfig};
 use crate::db;
 use crate::error::{preview_sql_statement, MigrationsError, MigrationsResult};
-use ::oracle::Connection;
+use oracledb::Connection;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
@@ -72,7 +72,11 @@ pub mod oracle {
 
     pub fn reset(config: &OracleConfig) -> MigrationsResult<()> {
         let conn = db::connect(config)?;
-        reset_schema_objects(&conn)
+        let result = reset_schema_objects(&conn);
+        drop(conn);
+        // Existing prepared cursors refer to the dropped tables.
+        db::discard_pool(config);
+        result
     }
 
     fn pending_migrations(conn: &Connection) -> MigrationsResult<Vec<Migration>> {
@@ -162,7 +166,7 @@ begin
         where table_name like 'OA\_%' escape '\'
         order by table_name desc
     ) loop
-        execute immediate 'drop table "' || rec.table_name || '" cascade constraints purge';
+        execute immediate 'drop table "' || replace(rec.table_name, '"', '""') || '" cascade constraints purge';
     end loop;
 end;
 "#;
@@ -179,19 +183,17 @@ end;
     ) -> MigrationsResult<std::collections::BTreeMap<String, String>> {
         let mut map = std::collections::BTreeMap::new();
         let rows = conn
-            .query(
-                "select version, checksum from oa_schema_migration order by version",
-                &[],
-            )
+            .statement("select version, checksum from oa_schema_migration order by version")
+            .and_then(|builder| builder.exclude_from_cache().build())
+            .and_then(|statement| statement.query(&[]))
             .map_err(|source| MigrationsError::LoadAppliedMigrations {
                 source: Box::new(source),
             })?;
 
         for row_result in rows {
-            let row: ::oracle::Row =
-                row_result.map_err(|source| MigrationsError::ReadMigrationHistoryRow {
-                    source: Box::new(source),
-                })?;
+            let row = row_result.map_err(|source| MigrationsError::ReadMigrationHistoryRow {
+                source: Box::new(source),
+            })?;
             let version: String =
                 row.get(0)
                     .map_err(|source| MigrationsError::ReadMigrationVersion {

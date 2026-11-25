@@ -20,13 +20,14 @@ use crate::processor::{
 use crate::storage::{
     ArchiveRetrievalStore, ArchiveSearchReadStore, ArtifactReadStore,
     CompositeDerivedObjectSearchStore, EnrichmentJobLifecycleStore, EnrichmentStateStore,
-    ImportWriteStore, OperatorStore, OracleArchiveRetrievalStore, OracleArtifactReadStore,
-    OracleDerivedMetadataStore, OracleEnrichmentJobStore, OracleImportWriteStore,
-    OracleOperatorStore, PostgresArtifactReadStore, PostgresDerivedMetadataStore,
-    PostgresDerivedObjectEmbeddingStore, PostgresEnrichmentJobStore, PostgresImportWriteStore,
-    PostgresOperatorStore, PostgresRetrievalReadStore, PostgresWritebackStore,
-    SqliteArtifactReadStore, SqliteDerivedMetadataStore, SqliteEnrichmentJobStore,
-    SqliteImportWriteStore, SqliteOperatorStore, SqliteRetrievalReadStore, SqliteWritebackStore,
+    ImportWriteStore, OperatorStore, OracleArtifactReadStore, OracleDerivedMetadataStore,
+    OracleDerivedObjectEmbeddingStore, OracleEnrichmentJobStore, OracleImportWriteStore,
+    OracleOperatorStore, OracleRetrievalReadStore, OracleReviewStore, OracleWritebackStore,
+    PostgresArtifactReadStore, PostgresDerivedMetadataStore, PostgresDerivedObjectEmbeddingStore,
+    PostgresEnrichmentJobStore, PostgresImportWriteStore, PostgresOperatorStore,
+    PostgresRetrievalReadStore, PostgresWritebackStore, SqliteArtifactReadStore,
+    SqliteDerivedMetadataStore, SqliteEnrichmentJobStore, SqliteImportWriteStore,
+    SqliteOperatorStore, SqliteRetrievalReadStore, SqliteWritebackStore,
 };
 use crate::vector::QdrantVectorStore;
 
@@ -170,6 +171,12 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
 
     match &config.relational_store {
         RelationalStoreConfig::Postgres(pg_config) => {
+            if matches!(config.vector_store, VectorStoreConfig::OracleNative) {
+                return Err(ConfigError::InvalidVectorStoreConfig {
+                    message: "postgres relational storage does not support Oracle native vectors"
+                        .to_string(),
+                });
+            }
             if matches!(config.vector_store, VectorStoreConfig::PostgresPgVector) {
                 validate_postgres_embedding_schema(pg_config, embedding_provider.as_ref())?;
             }
@@ -215,6 +222,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                             pg_config.clone(),
                         ))),
                     ),
+                    VectorStoreConfig::OracleNative => unreachable!("validated above"),
                     VectorStoreConfig::Qdrant(qdrant_config) => {
                         let qdrant_impl = Arc::new(QdrantVectorStore::new(
                             qdrant_config.as_ref().clone(),
@@ -264,6 +272,12 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
             })
         }
         RelationalStoreConfig::Sqlite(sqlite_config) => {
+            if matches!(config.vector_store, VectorStoreConfig::OracleNative) {
+                return Err(ConfigError::InvalidVectorStoreConfig {
+                    message: "sqlite relational storage does not support Oracle native vectors"
+                        .to_string(),
+                });
+            }
             if matches!(config.vector_store, VectorStoreConfig::PostgresPgVector) {
                 return Err(ConfigError::InvalidVectorStoreConfig {
                     message: "sqlite relational storage does not support pgvector".to_string(),
@@ -306,6 +320,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                         None,
                     ),
                     VectorStoreConfig::PostgresPgVector => unreachable!("validated above"),
+                    VectorStoreConfig::OracleNative => unreachable!("validated above"),
                     VectorStoreConfig::Qdrant(qdrant_config) => {
                         let qdrant_impl = Arc::new(QdrantVectorStore::new(
                             qdrant_config.as_ref().clone(),
@@ -357,11 +372,9 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
             })
         }
         RelationalStoreConfig::Oracle(db_config) => {
-            if !matches!(config.vector_store, VectorStoreConfig::Disabled) {
+            if matches!(config.vector_store, VectorStoreConfig::PostgresPgVector) {
                 return Err(ConfigError::InvalidVectorStoreConfig {
-                    message:
-                        "oracle relational storage does not yet support external vector providers"
-                            .to_string(),
+                    message: "oracle relational storage does not support pgvector".to_string(),
                 });
             }
             let import_store: Arc<dyn ImportWriteStore + Send + Sync> =
@@ -370,36 +383,69 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 Arc::new(OracleArtifactReadStore::new(db_config.clone()));
             let operator_store: Arc<dyn OperatorStore + Send + Sync> =
                 Arc::new(OracleOperatorStore::new(db_config.clone()));
-            let retrieval_store: Arc<dyn ArchiveRetrievalStore> =
-                Arc::new(OracleArchiveRetrievalStore::new(db_config.clone()));
+            let retrieval = Arc::new(OracleRetrievalReadStore::new(db_config.clone()));
+            let writeback_store = Arc::new(OracleWritebackStore::new(db_config.clone()));
+            let review_store = Arc::new(OracleReviewStore::new(db_config.clone()));
+            let enrichment_store = Arc::new(OracleEnrichmentJobStore::new(db_config.clone()));
+            let metadata_store = Arc::new(OracleDerivedMetadataStore::new(db_config.clone()));
             let processor_factory = build_processor_factory(&config.inference)?;
+
+            let (cross_artifact_store, object_search_store, embedding_store): VectorStoreBundle =
+                match &config.vector_store {
+                    VectorStoreConfig::Disabled => (retrieval.clone(), retrieval.clone(), None),
+                    VectorStoreConfig::OracleNative => (
+                        retrieval.clone(),
+                        retrieval.clone(),
+                        Some(Arc::new(OracleDerivedObjectEmbeddingStore::new(
+                            db_config.clone(),
+                        ))),
+                    ),
+                    VectorStoreConfig::PostgresPgVector => unreachable!("validated above"),
+                    VectorStoreConfig::Qdrant(qdrant_config) => {
+                        let qdrant = Arc::new(QdrantVectorStore::new(
+                            qdrant_config.as_ref().clone(),
+                            embedding_provider.as_deref(),
+                        )?);
+                        let composite = Arc::new(CompositeDerivedObjectSearchStore::new(
+                            retrieval.clone(),
+                            retrieval.clone(),
+                            retrieval.clone(),
+                            qdrant.clone(),
+                        ));
+                        (composite.clone(), composite, Some(qdrant))
+                    }
+                };
+            let writeback_options = crate::storage::WritebackOptions {
+                enqueue_embed: embedding_provider.is_some() && embedding_store.is_some(),
+                enqueue_reconcile: true,
+            };
             let app = Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
-                import_store: Arc::clone(&import_store),
-                read_store: Arc::clone(&read_store),
-                retrieval_store,
-                search_read_store: None,
-                artifact_detail_store: None,
-                cross_artifact_store: None,
-                object_search_store: None,
-                review_store: None,
-                object_search_embedding_provider: None,
-                object_store: Arc::clone(&object_store),
-                writeback_store: None,
-                writeback_options: crate::storage::WritebackOptions::default(),
+                import_store,
+                read_store: read_store.clone(),
+                retrieval_store: retrieval.clone(),
+                search_read_store: Some(retrieval.clone()),
+                artifact_detail_store: Some(retrieval.clone()),
+                cross_artifact_store: Some(cross_artifact_store.clone()),
+                object_search_store: Some(object_search_store.clone()),
+                review_store: Some(review_store),
+                object_search_embedding_provider: embedding_provider.clone(),
+                object_store,
+                writeback_store: Some(writeback_store.clone()),
+                writeback_options,
             }));
             Ok(ServiceBundle {
                 app,
                 read_store,
-                enrichment_store: Arc::new(OracleEnrichmentJobStore::new(db_config.clone())),
-                state_store: Arc::new(OracleDerivedMetadataStore::new(db_config.clone())),
-                derived_store: Arc::new(OracleDerivedMetadataStore::new(db_config.clone())),
-                cross_artifact_store: None,
-                lookup_store: None,
-                writeback_store: None,
-                object_search_store: None,
+                enrichment_store,
+                state_store: metadata_store.clone(),
+                derived_store: metadata_store,
+                cross_artifact_store: Some(cross_artifact_store),
+                lookup_store: Some(retrieval),
+                writeback_store: Some(writeback_store),
+                object_search_store: Some(object_search_store),
                 processor_factory,
-                embedding_store: None,
-                embedding_provider: None,
+                embedding_store,
+                embedding_provider,
                 operator_store,
             })
         }

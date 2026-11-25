@@ -21,6 +21,11 @@ impl ArchiveRetrievalStore for OracleArchiveRetrievalStore {
         intents: &[RetrievalIntent],
         limit_per_intent: usize,
     ) -> StorageResult<Vec<RetrievedContextItem>> {
+        let limit = i64::try_from(limit_per_intent).map_err(|_| {
+            super::invalid_write(format!(
+                "Oracle retrieval limit out of range: {limit_per_intent}"
+            ))
+        })?;
         let conn = db::connect(&self.config)?;
         let mut items = Vec::new();
         for intent in intents {
@@ -33,41 +38,46 @@ impl ArchiveRetrievalStore for OracleArchiveRetrievalStore {
                 _ => "",
             };
             let sql = format!(
-                "SELECT * FROM (
-                    SELECT d.derived_object_type,
-                           d.derived_object_id,
-                           NVL(d.artifact_id, ''),
-                           d.title,
-                           d.body_text
-                      FROM oa_derived_object d
-                     WHERE (d.artifact_id IS NULL OR d.artifact_id <> :1)
-                       AND d.object_status = 'active'
-                       {derived_type_filter}
-                       AND (
-                            LOWER(NVL(d.title, '')) LIKE :2
-                            OR LOWER(NVL(d.body_text, '')) LIKE :2
-                            OR LOWER(NVL(d.object_json, '')) LIKE :2
-                       )
-                ) WHERE ROWNUM <= :3"
+                "SELECT d.derived_object_type,
+                        d.derived_object_id,
+                        d.artifact_id,
+                        d.title,
+                        d.body_text
+                   FROM oa_derived_object d
+                  WHERE (d.artifact_id IS NULL OR d.artifact_id <> :1)
+                    AND d.object_status = 'active'
+                    {derived_type_filter}
+                    AND (
+                         LOWER(d.title) LIKE :2
+                         OR LOWER(d.body_text) LIKE :2
+                         OR LOWER(d.object_json) LIKE :2
+                    )
+                  ORDER BY d.derived_object_id
+                  FETCH FIRST :3 ROWS ONLY"
             );
-            let rows = conn
-                .query(
-                    &sql,
-                    &[&artifact_id, &like_pattern, &(limit_per_intent as i64)],
-                )
-                .map_err(|source| StorageError::ListArtifacts {
-                    source: Box::new(source),
-                })?;
+            let db_error = |source| StorageError::ListArtifacts {
+                source: Box::new(source),
+            };
+            let rows = super::read_statement(&conn, &sql)
+                .and_then(|statement| {
+                    statement.query_named(&[
+                        ("1", &artifact_id),
+                        ("2", &like_pattern),
+                        ("3", &limit),
+                    ])
+                })
+                .map_err(db_error)?;
             for row_result in rows {
-                let row = row_result.map_err(|source| StorageError::ListArtifacts {
-                    source: Box::new(source),
-                })?;
+                let row = row_result.map_err(db_error)?;
                 items.push(RetrievedContextItem {
-                    item_type: row.get::<_, String>(0).unwrap_or_default(),
-                    object_id: row.get::<_, String>(1).unwrap_or_default(),
-                    artifact_id: row.get::<_, String>(2).unwrap_or_default(),
-                    title: row.get::<_, Option<String>>(3).unwrap_or(None),
-                    body_text: row.get::<_, Option<String>>(4).unwrap_or(None),
+                    item_type: row.get(0).map_err(db_error)?,
+                    object_id: row.get(1).map_err(db_error)?,
+                    artifact_id: row
+                        .get::<Option<String>>(2)
+                        .map_err(db_error)?
+                        .unwrap_or_default(),
+                    title: row.get::<Option<String>>(3).map_err(db_error)?,
+                    body_text: row.get::<Option<String>>(4).map_err(db_error)?,
                     supporting_segment_ids: Vec::new(),
                     retrieval_reason: intent.question.clone(),
                     matched_fields: vec!["title_or_body_text".to_string()],

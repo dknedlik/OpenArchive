@@ -73,11 +73,19 @@ impl ProviderHarness for OracleHarness {
     fn fetch_job_record(&self, job_id: &str) -> JobRecord {
         let conn = open_archive::db::connect(&self.0).expect("connect");
         let row = conn
-            .query_row_as::<(String, i32, Option<String>, Option<String>)>(
+            .query_row(
                 "SELECT job_status, attempt_count, claimed_by, last_error_message \
                  FROM oa_enrichment_job WHERE job_id = :1",
                 &[&job_id],
             )
+            .and_then(|row| {
+                Ok((
+                    row.get::<String>(0)?,
+                    row.get::<i32>(1)?,
+                    row.get::<Option<String>>(2)?,
+                    row.get::<Option<String>>(3)?,
+                ))
+            })
             .expect("job row should exist");
         JobRecord {
             status: row.0,
@@ -173,4 +181,90 @@ fn test_claim_skips_future_available_at() {
 fn test_non_claiming_worker_cannot_complete_job() {
     let Some(harness) = harness() else { return };
     contracts::contract_non_claiming_worker_cannot_complete_job(&harness);
+}
+
+#[test]
+#[ignore = "requires local Oracle; set OA_ORACLE_INTEGRATION_TESTS=1 and OA_ALLOW_SCHEMA_RESET=1"]
+fn global_object_reconcile_jobs_persist_batch_lifecycle() {
+    use open_archive::storage::{
+        EnrichmentTier, JobStatus, JobType, NewEnrichmentBatch, NewEnrichmentJob,
+    };
+
+    let Some(harness) = harness() else { return };
+    let _guard = fixtures::lock_live_test();
+    harness.reset_schema();
+    let store = harness.job_store();
+    let worker_id = "enrichment:test:object_reconcile:worker";
+    store
+        .enqueue_jobs(&[NewEnrichmentJob {
+            job_id: "global-reconcile".to_string(),
+            artifact_id: None,
+            job_type: JobType::ObjectReconcile,
+            enrichment_tier: EnrichmentTier::Default,
+            spawned_by_job_id: None,
+            job_status: JobStatus::Pending,
+            max_attempts: 3,
+            priority_no: 100,
+            required_capabilities: vec!["text".to_string()],
+            payload_json: "{}".to_string(),
+        }])
+        .unwrap();
+    let claimed = store
+        .claim_jobs_by_type(worker_id, JobType::ObjectReconcile, None, 1)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].artifact_id, None);
+
+    let batch = NewEnrichmentBatch {
+        provider_batch_id: "initial-batch".to_string(),
+        provider_name: "test".to_string(),
+        stage_name: "object_reconcile".to_string(),
+        phase_name: "initial".to_string(),
+        owner_worker_id: worker_id.to_string(),
+        context_json: Some("{\"phase\":1}".to_string()),
+    };
+    store.record_batch_submission(&batch, &claimed).unwrap();
+    let running = store.load_running_batches(&batch.stage_name).unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].jobs, claimed);
+
+    let next = NewEnrichmentBatch {
+        provider_batch_id: "next-batch".to_string(),
+        phase_name: "next".to_string(),
+        ..batch.clone()
+    };
+    store
+        .transition_batch_submission(&batch.provider_batch_id, &next, &claimed)
+        .unwrap();
+    let running = store.load_running_batches(&batch.stage_name).unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].provider_batch_id, next.provider_batch_id);
+    assert_eq!(
+        store
+            .reconcile_stale_running_jobs(&batch.stage_name)
+            .unwrap(),
+        0
+    );
+
+    store
+        .fail_job(worker_id, &claimed[0].job_id, "provider failed")
+        .unwrap();
+    assert_eq!(
+        store
+            .reconcile_stale_running_batches(&batch.stage_name)
+            .unwrap(),
+        1
+    );
+    assert!(store
+        .load_running_batches(&batch.stage_name)
+        .unwrap()
+        .is_empty());
+
+    let conn = open_archive::db::connect(&harness.0).unwrap();
+    let row = conn.query_row(
+        "SELECT batch_status, last_error_message FROM oa_enrichment_batch WHERE provider_batch_id = :1",
+        &[&next.provider_batch_id],
+    ).unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "failed");
+    assert_eq!(row.get::<String>(1).unwrap(), "provider failed");
 }

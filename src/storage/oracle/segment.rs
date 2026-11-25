@@ -1,5 +1,5 @@
 use crate::error::{StorageError, StorageResult};
-use oracle::Connection;
+use oracledb::Connection;
 
 use crate::storage::types::NewSegment;
 

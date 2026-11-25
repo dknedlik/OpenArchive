@@ -8,7 +8,7 @@ use crate::storage::types::{
 };
 
 use super::job;
-use super::tx::commit_connection;
+use super::tx::in_transaction;
 
 pub struct OracleEnrichmentJobStore {
     config: OracleConfig,
@@ -22,12 +22,12 @@ impl OracleEnrichmentJobStore {
 
 impl EnrichmentJobLifecycleStore for OracleEnrichmentJobStore {
     fn enqueue_jobs(&self, jobs: &[NewEnrichmentJob]) -> StorageResult<()> {
-        let conn = db::connect(&self.config)?;
-        for job in jobs {
-            job::insert_job(&conn, job)?;
-        }
-        commit_connection(&conn, "enqueue enrichment jobs")?;
-        Ok(())
+        in_transaction(&self.config, "enqueue enrichment jobs", |conn| {
+            for job in jobs {
+                job::insert_job(conn, job)?;
+            }
+            Ok(())
+        })
     }
 
     fn claim_next_job(&self, worker_id: &str) -> StorageResult<Option<ClaimedJob>> {
@@ -90,45 +90,55 @@ impl EnrichmentJobLifecycleStore for OracleEnrichmentJobStore {
 
     fn record_batch_submission(
         &self,
-        _batch: &NewEnrichmentBatch,
-        _jobs: &[ClaimedJob],
+        batch: &NewEnrichmentBatch,
+        jobs: &[ClaimedJob],
     ) -> StorageResult<()> {
-        Ok(())
+        in_transaction(&self.config, "record enrichment batch", |conn| {
+            job::insert_batch(conn, batch, jobs)
+        })
     }
 
     fn transition_batch_submission(
         &self,
-        _completed_provider_batch_id: &str,
-        _next_batch: &NewEnrichmentBatch,
-        _jobs: &[ClaimedJob],
+        completed_provider_batch_id: &str,
+        next_batch: &NewEnrichmentBatch,
+        jobs: &[ClaimedJob],
     ) -> StorageResult<()> {
-        Ok(())
+        in_transaction(&self.config, "transition enrichment batch", |conn| {
+            job::finish_batch(conn, completed_provider_batch_id, None)?;
+            job::insert_batch(conn, next_batch, jobs)
+        })
     }
 
-    fn complete_batch(&self, _provider_batch_id: &str) -> StorageResult<()> {
-        Ok(())
+    fn complete_batch(&self, provider_batch_id: &str) -> StorageResult<()> {
+        in_transaction(&self.config, "complete enrichment batch", |conn| {
+            job::finish_batch(conn, provider_batch_id, None)
+        })
     }
 
-    fn fail_batch_record(
-        &self,
-        _provider_batch_id: &str,
-        _error_message: &str,
-    ) -> StorageResult<()> {
-        Ok(())
+    fn fail_batch_record(&self, provider_batch_id: &str, error_message: &str) -> StorageResult<()> {
+        in_transaction(&self.config, "fail enrichment batch", |conn| {
+            job::finish_batch(conn, provider_batch_id, Some(error_message))
+        })
     }
 
     fn load_running_batches(
         &self,
-        _stage_name: &str,
+        stage_name: &str,
     ) -> StorageResult<Vec<PersistedEnrichmentBatch>> {
-        Ok(Vec::new())
+        let conn = db::connect(&self.config)?;
+        job::load_running_batches(&conn, stage_name)
     }
 
-    fn reconcile_stale_running_batches(&self, _stage_name: &str) -> StorageResult<usize> {
-        Ok(0)
+    fn reconcile_stale_running_batches(&self, stage_name: &str) -> StorageResult<usize> {
+        in_transaction(&self.config, "reconcile stale enrichment batches", |conn| {
+            job::reconcile_stale_running_batches(conn, stage_name)
+        })
     }
 
-    fn reconcile_stale_running_jobs(&self, _stage_name: &str) -> StorageResult<usize> {
-        Ok(0)
+    fn reconcile_stale_running_jobs(&self, stage_name: &str) -> StorageResult<usize> {
+        in_transaction(&self.config, "reconcile stale enrichment jobs", |conn| {
+            job::reconcile_stale_running_jobs(conn, stage_name)
+        })
     }
 }
