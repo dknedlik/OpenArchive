@@ -243,7 +243,10 @@ pub fn contract_claim_complete_happy_path<H: ProviderHarness + ?Sized>(harness: 
         .expect("should claim the pending job");
 
     assert_eq!(claimed.job_id, expected_job_id);
-    assert_eq!(claimed.artifact_id, expected_artifact_id);
+    assert_eq!(
+        claimed.artifact_id.as_deref(),
+        Some(expected_artifact_id.as_str())
+    );
     assert_eq!(claimed.job_type, JobType::ArtifactExtract);
     assert_eq!(claimed.attempt_count, 1);
     assert_eq!(claimed.max_attempts, 3);
@@ -558,7 +561,6 @@ pub fn contract_writes_summary_classification_and_memory<H: DerivedMetadataHarne
 
     let run_id = format!("drv-run-{}", fixture.artifact_id);
     let summary_id = format!("summary-{}", fixture.artifact_id);
-    let classification_id = format!("class-{}", fixture.artifact_id);
     let memory_id = format!("memory-{}", fixture.artifact_id);
 
     let result = harness
@@ -568,7 +570,6 @@ pub fn contract_writes_summary_classification_and_memory<H: DerivedMetadataHarne
             FixtureDerivationAttemptSpec {
                 run_id: &run_id,
                 summary_id: &summary_id,
-                classification_id: &classification_id,
                 memory_id: &memory_id,
                 pipeline_version: "1.0.0",
                 provider_name: "fixture",
@@ -579,20 +580,23 @@ pub fn contract_writes_summary_classification_and_memory<H: DerivedMetadataHarne
         .expect("derivation write should succeed");
 
     assert_eq!(result.derivation_run_id, run_id);
-    assert_eq!(result.derived_object_ids.len(), 3);
+    assert_eq!(result.derived_object_ids.len(), 2);
 
     let run_row = harness.fetch_derivation_run_record(&run_id);
     assert_eq!(run_row.artifact_id, fixture.artifact_id);
-    assert_eq!(run_row.run_type, "summary_extraction");
+    assert_eq!(run_row.run_type, "artifact_reconciliation");
     assert_eq!(run_row.run_status, "completed");
-    assert_eq!(harness.count_derived_objects_for_run(&run_id), 3);
+    assert_eq!(harness.count_derived_objects_for_run(&run_id), 2);
 
-    let classification_payload = harness.fetch_object_json(&classification_id);
+    let summary_payload = harness.fetch_object_json(&summary_id);
     assert_eq!(
-        classification_payload["classification_type"],
+        summary_payload["classifications"][0]["classification_type"],
         "conversation_type"
     );
-    assert_eq!(classification_payload["classification_value"], "greeting");
+    assert_eq!(
+        summary_payload["classifications"][0]["classification_value"],
+        "greeting"
+    );
 }
 
 pub fn contract_rerun_supersedes_previous_active_objects<H: DerivedMetadataHarness + ?Sized>(
@@ -614,7 +618,6 @@ pub fn contract_rerun_supersedes_previous_active_objects<H: DerivedMetadataHarne
             FixtureDerivationAttemptSpec {
                 run_id: &run_a,
                 summary_id: &format!("summary-a-{}", fixture.artifact_id),
-                classification_id: &format!("class-a-{}", fixture.artifact_id),
                 memory_id: &format!("memory-a-{}", fixture.artifact_id),
                 pipeline_version: "1.0.0",
                 provider_name: "fixture",
@@ -631,7 +634,6 @@ pub fn contract_rerun_supersedes_previous_active_objects<H: DerivedMetadataHarne
             FixtureDerivationAttemptSpec {
                 run_id: &run_b,
                 summary_id: &format!("summary-b-{}", fixture.artifact_id),
-                classification_id: &format!("class-b-{}", fixture.artifact_id),
                 memory_id: &format!("memory-b-{}", fixture.artifact_id),
                 pipeline_version: "1.0.1",
                 provider_name: "fixture",
@@ -649,19 +651,19 @@ pub fn contract_rerun_supersedes_previous_active_objects<H: DerivedMetadataHarne
     );
     assert_eq!(
         harness.count_derived_objects_for_run_with_status(&run_a, "superseded"),
-        3
+        2
     );
     assert_eq!(
         harness.count_derived_objects_for_run_with_status(&run_b, "active"),
-        3
+        2
     );
     assert_eq!(
         harness.count_derived_objects_for_artifact_with_status(&fixture.artifact_id, "active"),
-        3
+        2
     );
     assert_eq!(
         harness.count_derived_objects_for_artifact_with_status(&fixture.artifact_id, "superseded"),
-        3
+        2
     );
 }
 

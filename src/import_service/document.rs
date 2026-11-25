@@ -60,7 +60,7 @@ pub(super) fn build_document_artifact_set(
         imported_note_metadata: ImportedNoteMetadataWriteSet::default(),
         job: NewEnrichmentJob {
             job_id: new_id("job"),
-            artifact_id: artifact_id.clone(),
+            artifact_id: Some(artifact_id.clone()),
             job_type: JobType::ArtifactExtract,
             enrichment_tier: crate::storage::EnrichmentTier::Default,
             spawned_by_job_id: None,

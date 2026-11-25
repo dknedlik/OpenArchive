@@ -27,7 +27,7 @@ pub fn sync_reconcile_links_for_archive_links(
 ) -> StorageResult<()> {
     for archive_link in archive_links {
         let row = conn
-            .query_row_as::<(String, String, String, String)>(
+            .query_row_as::<(Option<String>, Option<String>, String, String)>(
                 "SELECT src.artifact_id,
                         tgt.artifact_id,
                         src.derived_object_type,
@@ -39,12 +39,7 @@ pub fn sync_reconcile_links_for_archive_links(
                 &[&archive_link.source_object_id, &archive_link.target_object_id],
             )
             .or_else(|source| match source.kind() {
-                oracle::ErrorKind::NoDataFound => Ok((
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                )),
+                oracle::ErrorKind::NoDataFound => Ok((None, None, String::new(), String::new())),
                 _ => Err(StorageError::InsertArtifactLink {
                     source_artifact_id: String::new(),
                     target_artifact_id: String::new(),
@@ -53,15 +48,18 @@ pub fn sync_reconcile_links_for_archive_links(
                 }),
             })?;
 
-        if row.0.is_empty() || row.1.is_empty() || row.0 == row.1 {
+        let (Some(src_art), Some(tgt_art)) = (row.0, row.1) else {
+            continue;
+        };
+        if src_art.is_empty() || tgt_art.is_empty() || src_art == tgt_art {
             continue;
         }
 
-        let link_value = format!("{}:{}:{}", archive_link.link_type, row.2, row.3);
+        let link_value = format!("{}:{}:{}", archive_link.link_type.as_str(), row.2, row.3);
         insert_artifact_link(
             conn,
-            &row.0,
-            &row.1,
+            &src_art,
+            &tgt_art,
             ArtifactLinkType::ReconciledObject,
             &link_value,
         )?;

@@ -59,7 +59,7 @@ pub fn claim_next_job(
     };
 
     let job_id: String = row.get(0);
-    let artifact_id: String = row.get(1);
+    let artifact_id: Option<String> = row.get(1);
     let job_type_str: String = row.get(2);
     let tier_str: String = row.get(3);
     let spawned_by_job_id: Option<String> = row.get(4);
@@ -99,7 +99,9 @@ pub fn claim_next_job(
         )
         .map_err(map_pg_storage_err)?;
 
-    recompute_artifact_enrichment_status(client, &artifact_id)?;
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(client, artifact_id)?;
+    }
     client.batch_execute("COMMIT").map_err(map_pg_storage_err)?;
 
     Ok(Some(ClaimedJob {
@@ -157,7 +159,7 @@ pub fn claim_matching_jobs(
         };
 
         let job_id: String = row.get(0);
-        let artifact_id: String = row.get(1);
+        let artifact_id: Option<String> = row.get(1);
         let job_type_str: String = row.get(2);
         let tier_str: String = row.get(3);
         let spawned_by_job_id: Option<String> = row.get(4);
@@ -196,7 +198,9 @@ pub fn claim_matching_jobs(
             )
             .map_err(map_pg_storage_err)?;
 
-        recompute_artifact_enrichment_status(client, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status(client, artifact_id)?;
+        }
         claimed.push(ClaimedJob {
             job_id,
             artifact_id,
@@ -267,7 +271,7 @@ pub fn claim_jobs_by_type(
         };
 
         let job_id: String = row.get(0);
-        let artifact_id: String = row.get(1);
+        let artifact_id: Option<String> = row.get(1);
         let job_type_str: String = row.get(2);
         let tier_str: String = row.get(3);
         let spawned_by_job_id: Option<String> = row.get(4);
@@ -306,7 +310,9 @@ pub fn claim_jobs_by_type(
             )
             .map_err(map_pg_storage_err)?;
 
-        recompute_artifact_enrichment_status(client, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status(client, artifact_id)?;
+        }
         claimed.push(ClaimedJob {
             job_id,
             artifact_id,
@@ -383,7 +389,7 @@ pub fn mark_job_retryable(
         });
     };
 
-    let artifact_id: String = row.get(0);
+    let artifact_id: Option<String> = row.get(0);
     let attempt_count: i32 = row.get(1);
     let max_attempts: i32 = row.get(2);
 
@@ -405,7 +411,9 @@ pub fn mark_job_retryable(
             )
             .map_err(map_pg_storage_err)?;
 
-        recompute_artifact_enrichment_status(client, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status(client, artifact_id)?;
+        }
         client.batch_execute("COMMIT").map_err(map_pg_storage_err)?;
         return Ok(RetryOutcome::RetriesExhausted);
     }
@@ -429,7 +437,9 @@ pub fn mark_job_retryable(
         )
         .map_err(map_pg_storage_err)?;
 
-    recompute_artifact_enrichment_status(client, &artifact_id)?;
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(client, artifact_id)?;
+    }
     client.batch_execute("COMMIT").map_err(map_pg_storage_err)?;
     Ok(RetryOutcome::Retried)
 }
@@ -461,7 +471,7 @@ pub fn reschedule_running_job(
             worker_id: worker_id.to_string(),
         });
     };
-    let artifact_id: String = row.get(0);
+    let artifact_id: Option<String> = row.get(0);
 
     client
         .execute(
@@ -482,7 +492,9 @@ pub fn reschedule_running_job(
         )
         .map_err(map_pg_storage_err)?;
 
-    recompute_artifact_enrichment_status(client, &artifact_id)?;
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(client, artifact_id)?;
+    }
     client.batch_execute("COMMIT").map_err(map_pg_storage_err)?;
     Ok(())
 }
@@ -597,7 +609,7 @@ pub fn load_running_batches(
         let owner_worker_id: String = row.get(4);
         let context_json: Option<String> = row.get(5);
         let job_id: String = row.get(6);
-        let artifact_id: String = row.get(7);
+        let artifact_id: Option<String> = row.get(7);
         let job_type_str: String = row.get(8);
         let tier_str: String = row.get(9);
         let spawned_by_job_id: Option<String> = row.get(10);
@@ -729,6 +741,8 @@ pub fn reconcile_stale_running_jobs(
                AND j.job_type = CASE $1
                      WHEN 'extract' THEN 'artifact_extract'
                      WHEN 'reconcile' THEN 'artifact_reconcile'
+                     WHEN 'object_reconcile' THEN 'object_reconcile'
+                     WHEN 'embed' THEN 'derived_object_embed'
                      ELSE j.job_type
                  END
                AND NOT EXISTS (
@@ -816,8 +830,10 @@ fn update_terminal_job(
             worker_id: worker_id.to_string(),
         });
     };
-    let artifact_id: String = row.get(0);
-    recompute_artifact_enrichment_status(client, &artifact_id)?;
+    let artifact_id: Option<String> = row.get(0);
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(client, artifact_id)?;
+    }
     client.batch_execute("COMMIT").map_err(map_pg_storage_err)?;
     Ok(())
 }
@@ -838,6 +854,18 @@ pub fn recompute_artifact_enrichment_status(
     client: &mut postgres::Client,
     artifact_id: &str,
 ) -> StorageResult<EnrichmentStatus> {
+    if let Some(row) = client
+        .query_opt(
+            "SELECT source_type FROM oa_artifact WHERE artifact_id = $1",
+            &[&artifact_id],
+        )
+        .map_err(map_pg_storage_err)?
+    {
+        let source_type: String = row.get(0);
+        if source_type == "mcp_live" {
+            return Ok(EnrichmentStatus::Completed);
+        }
+    }
     let snapshot = load_artifact_enrichment_snapshot(client, artifact_id)?;
     let next_status = derive_artifact_enrichment_status(snapshot);
     client

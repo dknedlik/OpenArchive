@@ -64,14 +64,6 @@ impl ModelReconciliationOutput {
                     .iter()
                     .map(|entity| entity.entity_key.clone()),
             )
-            .chain(input.relationships.iter().map(|relationship| {
-                format!(
-                    "{}:{}:{}",
-                    relationship.relationship_type,
-                    relationship.subject_key,
-                    relationship.object_key
-                )
-            }))
             .collect();
         let target_kinds: HashMap<String, &'static str> = input
             .memories
@@ -83,17 +75,6 @@ impl ModelReconciliationOutput {
                     .iter()
                     .map(|entity| (entity.entity_key.clone(), "entity")),
             )
-            .chain(input.relationships.iter().map(|relationship| {
-                (
-                    format!(
-                        "{}:{}:{}",
-                        relationship.relationship_type,
-                        relationship.subject_key,
-                        relationship.object_key
-                    ),
-                    "relationship",
-                )
-            }))
             .collect();
         let mut seen_targets = HashSet::new();
 
@@ -181,7 +162,7 @@ impl ModelReconciliationOutput {
 
         if seen_targets != valid_targets {
             return Err(ProcessorError::InvalidModelOutput {
-                detail: "reconciliation output must provide exactly one decision for each candidate memory, entity, or relationship"
+                detail: "reconciliation output must provide exactly one decision for each candidate memory or entity"
                     .to_string(),
             });
         }
@@ -251,12 +232,6 @@ fn allowed_match_ids_by_target(
                 .iter()
                 .map(|entity| entity.entity_key.clone()),
         )
-        .chain(input.relationships.iter().map(|relationship| {
-            format!(
-                "{}:{}:{}",
-                relationship.relationship_type, relationship.subject_key, relationship.object_key
-            )
-        }))
         .collect();
 
     let trimmed = input.retrieval_results_json.trim();

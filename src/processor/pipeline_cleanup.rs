@@ -282,21 +282,7 @@ fn text_overlap_score(left: &str, right: &str) -> f32 {
 }
 
 pub(crate) fn canonicalize_entity_type(raw: &str) -> String {
-    let raw = normalize_candidate_key_text(raw);
-    match raw.as_str() {
-        "brand" | "organization brand" => "brand".to_string(),
-        "organization" | "company" | "retailer" | "store" => "organization".to_string(),
-        "food product" | "food product or source" | "food source" | "product or ingredient" => {
-            "food_product".to_string()
-        }
-        "supplement form" | "supplement" => "supplement_form".to_string(),
-        "laboratory marker" | "biomarker" => "biomarker".to_string(),
-        "exercise program" | "training type" | "exercise type" => "training_type".to_string(),
-        "medication" | "medication or brand name mention" => "medication".to_string(),
-        "quality standard" => "quality_standard".to_string(),
-        "" => "entity".to_string(),
-        _ => raw.replace(' ', "_"),
-    }
+    crate::storage::canonicalize_entity_type_lossy(raw).to_string()
 }
 
 pub(crate) fn prefer_richer_optional_text(

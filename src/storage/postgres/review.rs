@@ -123,7 +123,14 @@ pub fn retry_artifact_enrichment(
         };
 
         let artifact_id_value: String = row.get(0);
-        let import_id: String = row.get(1);
+        let import_id: Option<String> = row.get(1);
+        let Some(import_id) = import_id else {
+            return Err(StorageError::InvalidDerivationWrite {
+                detail: format!(
+                    "artifact {artifact_id} is a live session without an import payload and cannot be re-extracted"
+                ),
+            });
+        };
         let source_type = parse_source_type(&artifact_id_value, row.get(2))?;
 
         let active_job_count: i64 = client
@@ -146,7 +153,7 @@ pub fn retry_artifact_enrichment(
         let job_id = new_id("job");
         let job = NewEnrichmentJob {
             job_id: job_id.clone(),
-            artifact_id: artifact_id_value.clone(),
+            artifact_id: Some(artifact_id_value.clone()),
             job_type: JobType::ArtifactExtract,
             enrichment_tier: EnrichmentTier::Default,
             spawned_by_job_id: None,

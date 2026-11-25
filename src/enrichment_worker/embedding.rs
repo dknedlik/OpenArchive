@@ -3,20 +3,23 @@ use super::{complete_job, new_id};
 use crate::embedding::EmbeddingProvider;
 use crate::storage::{
     ClaimedJob, DerivedObjectEmbeddingItem, DerivedObjectEmbeddingPayload,
-    DerivedObjectEmbeddingStore, EnrichmentJobLifecycleStore, EnrichmentTier, JobStatus, JobType,
-    NewDerivedObjectEmbedding, NewEnrichmentJob, ObjectStatus, WriteDerivedObject,
+    DerivedObjectEmbeddingStore, DerivedObjectLookupStore, EnrichmentJobLifecycleStore,
+    EnrichmentTier, JobStatus, JobType, NewDerivedObjectEmbedding, NewEnrichmentJob, ObjectStatus,
+    ScopeType, WriteDerivedObject,
 };
-use log::{error, info, warn};
+use log::{error, info};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
 
-const RETRYABLE_INFERENCE_BACKOFF_SECONDS: i64 = 60;
+pub(super) const RETRYABLE_INFERENCE_BACKOFF_SECONDS: i64 = 60;
 
 pub(super) fn process_embedding_job(
     worker_id: &str,
     claimed_job: &ClaimedJob,
     job_store: &dyn EnrichmentJobLifecycleStore,
+    lookup_store: Option<&dyn DerivedObjectLookupStore>,
     embedding_store: Option<&dyn DerivedObjectEmbeddingStore>,
     embedding_provider: Option<&dyn EmbeddingProvider>,
 ) -> std::result::Result<(), String> {
@@ -48,8 +51,61 @@ pub(super) fn process_embedding_job(
         ));
     };
 
-    let texts = payload
-        .objects
+    // Hydrate current active objects when a lookup store is available so retired
+    // objects are skipped and out-of-order jobs always embed the latest revision text.
+    let items_to_embed: Vec<DerivedObjectEmbeddingItem> = if let Some(lookup_store) = lookup_store {
+        let ids: Vec<String> = payload
+            .objects
+            .iter()
+            .map(|o| o.derived_object_id.clone())
+            .collect();
+        let active = lookup_store
+            .load_active_objects_by_ids(&ids)
+            .map_err(|err| {
+                fail_job(
+                    job_store,
+                    worker_id,
+                    &claimed_job.job_id,
+                    "Failed to hydrate active objects before embedding",
+                    err,
+                )
+            })?;
+        let active_by_id: HashMap<String, _> = active
+            .into_iter()
+            .map(|obj| (obj.derived_object_id.clone(), obj))
+            .collect();
+        payload
+            .objects
+            .iter()
+            .filter_map(|queued| {
+                let current = active_by_id.get(&queued.derived_object_id)?;
+                let body_text = current
+                    .body_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(queued.body_text.as_str())
+                    .to_string();
+                Some(DerivedObjectEmbeddingItem {
+                    derived_object_id: current.derived_object_id.clone(),
+                    artifact_id: current.artifact_id.clone(),
+                    scope_type: current.scope_type,
+                    derived_object_type: current.derived_object_type.as_str().to_string(),
+                    title: current.title.clone(),
+                    body_text,
+                })
+            })
+            .collect()
+    } else {
+        payload.objects.clone()
+    };
+
+    if items_to_embed.is_empty() {
+        complete_job(job_store, worker_id, &claimed_job.job_id)?;
+        return Ok(());
+    }
+
+    let texts = items_to_embed
         .iter()
         .map(DerivedObjectEmbeddingItem::text_for_embedding)
         .collect::<Vec<_>>();
@@ -68,7 +124,7 @@ pub(super) fn process_embedding_job(
         }
     })?;
 
-    if vectors.len() != payload.objects.len() {
+    if vectors.len() != items_to_embed.len() {
         return Err(fail_job_message(
             job_store,
             worker_id,
@@ -76,13 +132,12 @@ pub(super) fn process_embedding_job(
             format!(
                 "Embedding provider returned {} vectors for {} objects",
                 vectors.len(),
-                payload.objects.len()
+                items_to_embed.len()
             ),
         ));
     }
 
-    let embeddings = payload
-        .objects
+    let embeddings = items_to_embed
         .iter()
         .zip(vectors)
         .map(|(object, embedding)| {
@@ -100,9 +155,20 @@ pub(super) fn process_embedding_job(
                     ),
                 )
             })?;
+            // Only apply legacy batch-level artifact_id fallback to non-global items;
+            // global canonical objects must always keep artifact_id = None.
+            let item_artifact_id = if object.scope_type == ScopeType::Global {
+                None
+            } else {
+                object
+                    .artifact_id
+                    .clone()
+                    .or_else(|| payload.artifact_id.clone())
+            };
             Ok(NewDerivedObjectEmbedding {
                 derived_object_id: object.derived_object_id.clone(),
-                artifact_id: payload.artifact_id.clone(),
+                artifact_id: item_artifact_id,
+                scope_type: object.scope_type,
                 derived_object_type,
                 provider_name: embedding_provider.provider_name().to_string(),
                 model_name: embedding_provider.model_name().to_string(),
@@ -130,7 +196,7 @@ pub(super) fn process_embedding_job(
 
 pub(super) fn build_embedding_job(
     claimed_job: &ClaimedJob,
-    artifact_id: &str,
+    artifact_id: Option<&str>,
     objects: &[WriteDerivedObject],
 ) -> Option<NewEnrichmentJob> {
     let items = objects
@@ -152,6 +218,8 @@ pub(super) fn build_embedding_job(
                 .to_string();
             Some(DerivedObjectEmbeddingItem {
                 derived_object_id: object.derived_object_id.clone(),
+                artifact_id: object.artifact_id.clone(),
+                scope_type: object.scope_type,
                 derived_object_type: derived_object_type.as_str().to_string(),
                 title: object.payload.title().map(ToOwned::to_owned),
                 body_text,
@@ -165,7 +233,7 @@ pub(super) fn build_embedding_job(
 
     Some(NewEnrichmentJob {
         job_id: new_id("job"),
-        artifact_id: artifact_id.to_string(),
+        artifact_id: artifact_id.map(ToOwned::to_owned),
         job_type: JobType::DerivedObjectEmbed,
         enrichment_tier: EnrichmentTier::Default,
         spawned_by_job_id: Some(claimed_job.job_id.clone()),
@@ -175,19 +243,6 @@ pub(super) fn build_embedding_job(
         required_capabilities: vec!["text".to_string()],
         payload_json: DerivedObjectEmbeddingPayload::new_v1(artifact_id, items).to_json(),
     })
-}
-
-pub(super) fn try_enqueue_embedding_job(
-    job_store: &dyn EnrichmentJobLifecycleStore,
-    parent_job_id: &str,
-    embedding_job: &NewEnrichmentJob,
-) {
-    if let Err(err) = job_store.enqueue_jobs(std::slice::from_ref(embedding_job)) {
-        warn!(
-            "Failed to enqueue embedding job {} spawned by {}: {}",
-            embedding_job.job_id, parent_job_id, err
-        );
-    }
 }
 
 pub(super) fn sha256_hex(input: &str) -> String {
@@ -208,6 +263,7 @@ pub(super) fn embedding_error_is_retryable(err: &crate::error::EmbeddingError) -
 pub(super) fn embedding_worker_loop(
     worker_id: String,
     job_store: &dyn EnrichmentJobLifecycleStore,
+    lookup_store: Option<&dyn DerivedObjectLookupStore>,
     embedding_store: &dyn DerivedObjectEmbeddingStore,
     embedding_provider: &dyn EmbeddingProvider,
     poll_interval: Duration,
@@ -233,6 +289,7 @@ pub(super) fn embedding_worker_loop(
                     &worker_id,
                     &job,
                     job_store,
+                    lookup_store,
                     Some(embedding_store),
                     Some(embedding_provider),
                 ) {

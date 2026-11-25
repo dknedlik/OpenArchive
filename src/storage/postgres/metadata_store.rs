@@ -161,16 +161,30 @@ impl DerivedMetadataWriteStore for PostgresDerivedMetadataStore {
         begin_transaction(&mut client, &self.config.connection_string)?;
 
         let result = (|| {
+            // Serialize concurrent derivation attempts for the same artifact before
+            // reading, retiring, or replacing its generation.
+            if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
+                derivation::lock_artifact_for_derivation(
+                    &mut client,
+                    &self.config.connection_string,
+                    artifact_id,
+                )?;
+            }
             derivation::validate_derivation_attempt(
                 &mut client,
                 &self.config.connection_string,
                 &attempt,
             )?;
-            derivation::supersede_active_derived_objects(
-                &mut client,
-                &self.config.connection_string,
-                &attempt.run.artifact_id,
-            )?;
+            let prev_inferred_link_ids =
+                if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
+                    derivation::supersede_active_inferred_derived_objects(
+                        &mut client,
+                        &self.config.connection_string,
+                        artifact_id,
+                    )?
+                } else {
+                    Vec::new()
+                };
             derivation::insert_derivation_run(
                 &mut client,
                 &self.config.connection_string,
@@ -178,23 +192,135 @@ impl DerivedMetadataWriteStore for PostgresDerivedMetadataStore {
             )?;
 
             let mut derived_object_ids = Vec::with_capacity(attempt.objects.len());
+            let mut remapped_ids = std::collections::HashMap::<String, String>::new();
             for object_write in &attempt.objects {
+                let object = &object_write.object;
+                if object.scope_type == crate::storage::types::ScopeType::Global
+                    && object.payload.derived_object_type()
+                        == crate::storage::types::DerivedObjectType::Entity
+                {
+                    if let crate::storage::types::DerivedObjectPayload::Entity {
+                        object_json, ..
+                    } = &object.payload
+                    {
+                        if !object_json.candidate_key.is_empty() {
+                            let lock_key = format!("oa:entity:{}", object_json.candidate_key);
+                            derivation::acquire_xact_advisory_lock(
+                                &mut client,
+                                &self.config.connection_string,
+                                &lock_key,
+                            )?;
+                            if let Some(existing_id) = derivation::find_active_global_entity_by_key(
+                                &mut client,
+                                &self.config.connection_string,
+                                &object_json.candidate_key,
+                            )? {
+                                remapped_ids
+                                    .insert(object.derived_object_id.clone(), existing_id.clone());
+                                derived_object_ids.push(existing_id);
+                                continue;
+                            }
+                        }
+                    }
+                }
                 derivation::insert_derived_object(
                     &mut client,
                     &self.config.connection_string,
-                    &object_write.object,
+                    object,
                 )?;
-                derived_object_ids.push(object_write.object.derived_object_id.clone());
+                derived_object_ids.push(object.derived_object_id.clone());
             }
 
-            for link in &attempt.archive_links {
-                derivation::insert_archive_link(&mut client, &self.config.connection_string, link)?;
+            let mut actually_superseded = std::collections::HashSet::<String>::new();
+            for superseded_id in &attempt.superseded_object_ids {
+                if derivation::supersede_derived_object_by_id(
+                    &mut client,
+                    &self.config.connection_string,
+                    superseded_id,
+                )? {
+                    actually_superseded.insert(superseded_id.clone());
+                }
             }
+
+            for support in &attempt.supports {
+                let resolved_id = remapped_ids
+                    .get(&support.derived_object_id)
+                    .map(String::as_str)
+                    .unwrap_or(support.derived_object_id.as_str());
+                derivation::upsert_object_support(
+                    &mut client,
+                    &self.config.connection_string,
+                    support,
+                    resolved_id,
+                )?;
+            }
+
+            let mut resolved_links = Vec::with_capacity(attempt.archive_links.len());
+            for (link_idx, link) in attempt.archive_links.iter().enumerate() {
+                let source_object_id = remapped_ids
+                    .get(&link.source_object_id)
+                    .cloned()
+                    .unwrap_or_else(|| link.source_object_id.clone());
+                let target_object_id = remapped_ids
+                    .get(&link.target_object_id)
+                    .cloned()
+                    .unwrap_or_else(|| link.target_object_id.clone());
+                if source_object_id == target_object_id {
+                    continue;
+                }
+                if link.link_type == crate::storage::types::ArchiveLinkType::Supersedes
+                    && !actually_superseded.contains(&target_object_id)
+                {
+                    continue;
+                }
+                let mut resolved_link = link.clone();
+                resolved_link.source_object_id = source_object_id;
+                resolved_link.target_object_id = target_object_id;
+                let persisted_link_id = derivation::insert_archive_link(
+                    &mut client,
+                    &self.config.connection_string,
+                    &resolved_link,
+                )?;
+                if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
+                    if resolved_link.link_type != crate::storage::types::ArchiveLinkType::Supersedes
+                    {
+                        let lsup_id = format!("lsup-{}-{link_idx}", attempt.run.derivation_run_id);
+                        derivation::upsert_inferred_link_support(
+                            &mut client,
+                            &self.config.connection_string,
+                            &lsup_id,
+                            &persisted_link_id,
+                            artifact_id,
+                            &attempt.run.derivation_run_id,
+                        )?;
+                    }
+                }
+                resolved_link.archive_link_id = persisted_link_id;
+                resolved_links.push(resolved_link);
+            }
+            derivation::retire_unsupported_inferred_links(
+                &mut client,
+                &self.config.connection_string,
+                &prev_inferred_link_ids,
+            )?;
             artifact_link::sync_reconcile_links_for_archive_links(
                 &mut client,
                 &self.config.connection_string,
-                &attempt.archive_links,
+                &resolved_links,
             )?;
+
+            if let Some(embed_job) = attempt.embed_job.as_ref().and_then(|job| {
+                crate::storage::derivation_store::rewrite_embed_job_for_resolved_ids(
+                    job,
+                    &remapped_ids,
+                )
+            }) {
+                super::job::insert_job(&mut client, &embed_job)?;
+            }
+
+            if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
+                super::job::recompute_artifact_enrichment_status(&mut client, artifact_id)?;
+            }
 
             Ok(DerivationWriteResult {
                 derivation_run_id: attempt.run.derivation_run_id.clone(),

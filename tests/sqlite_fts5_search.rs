@@ -239,7 +239,10 @@ fn seed_dressage_corpus(conn: &Connection) -> (String, String, String) {
 }
 
 fn collect_artifact_ids(candidates: &[ArchiveSearchCandidate]) -> Vec<String> {
-    candidates.iter().map(|c| c.artifact_id.clone()).collect()
+    candidates
+        .iter()
+        .filter_map(|c| c.artifact_id.clone())
+        .collect()
 }
 
 #[test]
@@ -363,7 +366,10 @@ fn search_objects_multi_token_query_uses_fts5_or_semantics() {
         )
         .expect("object search should succeed");
 
-    let artifacts: Vec<String> = results.iter().map(|r| r.artifact_id.clone()).collect();
+    let artifacts: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.artifact_id.clone())
+        .collect();
     assert!(
         artifacts.contains(&high),
         "multi-token object search should hit the high-overlap artifact, got {artifacts:?}"
@@ -417,7 +423,10 @@ fn search_objects_without_query_falls_back_to_confidence_order() {
 
     // With no query we keep the legacy confidence-ordered behaviour. The seeded
     // confidence scores are 0.9 / 0.7 / 0.5, so the order should follow.
-    let artifacts: Vec<String> = results.iter().map(|r| r.artifact_id.clone()).collect();
+    let artifacts: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.artifact_id.clone())
+        .collect();
     let high_pos = artifacts.iter().position(|id| id == &high);
     let medium_pos = artifacts.iter().position(|id| id == &medium);
     let low_pos = artifacts.iter().position(|id| id == &low);

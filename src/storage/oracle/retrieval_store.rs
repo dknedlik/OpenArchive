@@ -27,25 +27,20 @@ impl ArchiveRetrievalStore for OracleArchiveRetrievalStore {
             let like_pattern = format!("%{}%", intent.query_text.to_ascii_lowercase());
             let derived_type_filter = match intent.intent_type.as_str() {
                 "memory_match" => "AND d.derived_object_type = 'memory'",
-                "relationship_lookup" => "AND d.derived_object_type = 'relationship'",
-                "topic_lookup" => "AND d.derived_object_type IN ('classification', 'summary')",
-                "contradiction_check" => {
-                    "AND d.derived_object_type IN ('memory', 'relationship')"
-                }
-                "entity_lookup" => {
-                    "AND d.derived_object_type IN ('memory', 'relationship', 'classification', 'summary')"
-                }
+                "topic_lookup" => "AND d.derived_object_type = 'summary'",
+                "contradiction_check" => "AND d.derived_object_type = 'memory'",
+                "entity_lookup" => "AND d.derived_object_type = 'entity'",
                 _ => "",
             };
             let sql = format!(
                 "SELECT * FROM (
                     SELECT d.derived_object_type,
                            d.derived_object_id,
-                           d.artifact_id,
+                           NVL(d.artifact_id, ''),
                            d.title,
                            d.body_text
                       FROM oa_derived_object d
-                     WHERE d.artifact_id <> :1
+                     WHERE (d.artifact_id IS NULL OR d.artifact_id <> :1)
                        AND d.object_status = 'active'
                        {derived_type_filter}
                        AND (

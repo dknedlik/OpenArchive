@@ -90,7 +90,10 @@ pub(super) fn parse_conversations_for_source(
         SourceType::ClaudeExport => parser::claude::parse_conversations(payload_bytes),
         SourceType::GrokExport => parser::grok::parse_conversations(payload_bytes),
         SourceType::GeminiTakeout => parser::gemini::parse_conversations(payload_bytes),
-        SourceType::TextFile | SourceType::MarkdownFile | SourceType::ObsidianVault => {
+        SourceType::TextFile
+        | SourceType::MarkdownFile
+        | SourceType::ObsidianVault
+        | SourceType::McpLive => {
             return Err(OpenArchiveError::Invariant(format!(
                 "conversation parser requested for non-conversation source {}",
                 source_type.as_str()
@@ -190,6 +193,11 @@ pub(super) fn source_import_spec(
                 "embeds",
             ],
         },
+        SourceType::McpLive => {
+            return Err(OpenArchiveError::Invariant(
+                "mcp_live sessions are created via live writeback, not batch import".to_string(),
+            ));
+        }
     };
     Ok(spec)
 }

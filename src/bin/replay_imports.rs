@@ -179,5 +179,6 @@ fn import_route(source_type: SourceType) -> &'static str {
         SourceType::TextFile => "/imports/text",
         SourceType::MarkdownFile => "/imports/markdown",
         SourceType::ObsidianVault => "/imports/obsidian",
+        SourceType::McpLive => "/imports/mcp_live",
     }
 }

@@ -220,11 +220,18 @@ pub(in crate::mcp::tools) fn handle_search_objects(
                         "derived_object_id": r.derived_object_id,
                         "artifact_id": r.artifact_id,
                         "derived_object_type": r.derived_object_type.as_str(),
+                        "origin_kind": r.origin_kind.as_str(),
+                        "scope_type": r.scope_type.as_str(),
                         "title": r.title,
                         "body_text": r.body_text,
                         "candidate_key": r.candidate_key,
                         "confidence_score": r.confidence_score,
+                        "created_at": r.created_at,
+                        "valid_from": r.valid_from,
+                        "valid_to": r.valid_to,
+                        "source_timestamp": r.source_timestamp,
                         "score": r.score,
+                        "similarity_score": r.similarity_score,
                     })
                 })
                 .collect();
@@ -308,12 +315,16 @@ pub(in crate::mcp::tools) fn handle_get_related(
         Some(v) => v,
         None => return tool_error("invalid_params", "get_related requires derived_object_id"),
     };
+    let include_inactive = arguments
+        .get("include_inactive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let limit = arguments
         .get("limit")
         .and_then(Value::as_u64)
         .map(|v| v as usize)
         .unwrap_or(20);
-    match service.get_related(derived_object_id, limit) {
+    match service.get_related(derived_object_id, include_inactive, limit) {
         Ok(mut entries) => {
             // `get_related` is a graph-traversal preview, not a full content
             // fetch. Embedding the entire `body_text` for every neighbour (as

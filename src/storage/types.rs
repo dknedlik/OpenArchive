@@ -26,6 +26,7 @@ pub enum SourceType {
     TextFile,
     MarkdownFile,
     ObsidianVault,
+    McpLive,
 }
 
 impl SourceType {
@@ -38,6 +39,7 @@ impl SourceType {
             SourceType::TextFile => "text_file",
             SourceType::MarkdownFile => "markdown_file",
             SourceType::ObsidianVault => "obsidian_vault",
+            SourceType::McpLive => "mcp_live",
         }
     }
 
@@ -50,6 +52,7 @@ impl SourceType {
             "text_file" => Some(Self::TextFile),
             "markdown_file" => Some(Self::MarkdownFile),
             "obsidian_vault" => Some(Self::ObsidianVault),
+            "mcp_live" => Some(Self::McpLive),
             _ => None,
         }
     }
@@ -407,6 +410,7 @@ impl SegmentType {
 pub enum JobType {
     ArtifactExtract,
     ArtifactReconcile,
+    ObjectReconcile,
     DerivedObjectEmbed,
 }
 
@@ -415,6 +419,7 @@ impl JobType {
         match self {
             JobType::ArtifactExtract => "artifact_extract",
             JobType::ArtifactReconcile => "artifact_reconcile",
+            JobType::ObjectReconcile => "object_reconcile",
             JobType::DerivedObjectEmbed => "derived_object_embed",
         }
     }
@@ -425,6 +430,7 @@ impl JobType {
         match value {
             "artifact_extract" => Some(Self::ArtifactExtract),
             "artifact_reconcile" => Some(Self::ArtifactReconcile),
+            "object_reconcile" => Some(Self::ObjectReconcile),
             "derived_object_embed" => Some(Self::DerivedObjectEmbed),
             _ => None,
         }
@@ -545,13 +551,11 @@ impl InputScopeType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DerivedObjectType {
     Summary,
-    Classification,
     Memory,
-    Relationship,
     Entity,
 }
 
@@ -559,9 +563,7 @@ impl DerivedObjectType {
     pub fn as_str(&self) -> &'static str {
         match self {
             DerivedObjectType::Summary => "summary",
-            DerivedObjectType::Classification => "classification",
             DerivedObjectType::Memory => "memory",
-            DerivedObjectType::Relationship => "relationship",
             DerivedObjectType::Entity => "entity",
         }
     }
@@ -569,26 +571,273 @@ impl DerivedObjectType {
     pub fn supports_embeddings(&self) -> bool {
         matches!(
             self,
-            DerivedObjectType::Summary
-                | DerivedObjectType::Memory
-                | DerivedObjectType::Relationship
-                | DerivedObjectType::Entity
+            DerivedObjectType::Summary | DerivedObjectType::Memory | DerivedObjectType::Entity
         )
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "summary" => Some(Self::Summary),
-            "classification" => Some(Self::Classification),
             "memory" => Some(Self::Memory),
-            "relationship" => Some(Self::Relationship),
             "entity" => Some(Self::Entity),
             _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// High-level semantic family for typed derived-object graph edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveLinkFamily {
+    Epistemic,
+    Structural,
+}
+
+/// Direction of an `ArchiveLink` relative to the queried node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkDirection {
+    Outgoing,
+    Incoming,
+}
+
+/// Bounded set of typed graph edges between derived objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveLinkType {
+    // Epistemic
+    Supersedes,
+    Contradicts,
+    Supports,
+    Refines,
+    // Structural
+    About,
+    PartOf,
+    DependsOn,
+    RelatedTo,
+}
+
+impl ArchiveLinkType {
+    pub const ALL: &'static [Self] = &[
+        Self::Supersedes,
+        Self::Contradicts,
+        Self::Supports,
+        Self::Refines,
+        Self::About,
+        Self::PartOf,
+        Self::DependsOn,
+        Self::RelatedTo,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Supersedes => "supersedes",
+            Self::Contradicts => "contradicts",
+            Self::Supports => "supports",
+            Self::Refines => "refines",
+            Self::About => "about",
+            Self::PartOf => "part_of",
+            Self::DependsOn => "depends_on",
+            Self::RelatedTo => "related_to",
+        }
+    }
+
+    pub fn family(&self) -> ArchiveLinkFamily {
+        match self {
+            Self::Supersedes | Self::Contradicts | Self::Supports | Self::Refines => {
+                ArchiveLinkFamily::Epistemic
+            }
+            Self::About | Self::PartOf | Self::DependsOn | Self::RelatedTo => {
+                ArchiveLinkFamily::Structural
+            }
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "supersedes" => Some(Self::Supersedes),
+            "contradicts" => Some(Self::Contradicts),
+            "supports" => Some(Self::Supports),
+            "refines" => Some(Self::Refines),
+            "about" => Some(Self::About),
+            "part_of" => Some(Self::PartOf),
+            "depends_on" => Some(Self::DependsOn),
+            "related_to" => Some(Self::RelatedTo),
+            _ => None,
+        }
+    }
+
+    /// Map free-form extraction relationship labels into `(ArchiveLinkType, reversed)`.
+    /// When `reversed` is `true`, the caller must swap `(source, target)` endpoints
+    /// so directed predicates preserve their factual meaning.
+    pub fn normalize_extraction_relationship(raw: &str) -> (Self, bool) {
+        let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+        if let Some(exact) = Self::parse(&normalized) {
+            return (exact, false);
+        }
+        match normalized.as_str() {
+            "replaces" | "overrides" | "continues" => (Self::Supersedes, false),
+            "replaced_by" | "superseded_by" => (Self::Supersedes, true),
+            "conflicts_with" | "opposes" | "incompatible_with" => (Self::Contradicts, false),
+            "corroborates" | "confirms" | "validates" => (Self::Supports, false),
+            "supported_by" | "confirmed_by" => (Self::Supports, true),
+            "elaborates" | "extends" | "updates" | "clarifies" => (Self::Refines, false),
+            "refined_by" | "extended_by" => (Self::Refines, true),
+            "describes" | "refers_to" | "mentions" | "concerns" => (Self::About, false),
+            "described_by" | "mentioned_in" => (Self::About, true),
+            "belongs_to" | "member_of" | "component_of" | "works_at" | "employed_by"
+            | "owned_by" | "authored_by" | "created_by" => (Self::PartOf, false),
+            "contains" | "includes" | "employs" | "owns" | "authored" | "created" => {
+                (Self::PartOf, true)
+            }
+            "uses" | "built_with" | "requires" | "relies_on" | "runs_on" | "powered_by"
+            | "integrates_with" => (Self::DependsOn, false),
+            "used_by" | "required_by" | "powers" => (Self::DependsOn, true),
+            _ => (Self::RelatedTo, false),
+        }
+    }
+}
+
+impl std::fmt::Display for ArchiveLinkType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub const CANONICAL_MEMORY_TYPES: &[&str] = &[
+    "personal_fact",
+    "preference",
+    "project_fact",
+    "ongoing_state",
+    "decision",
+    "reference",
+];
+
+pub const CANONICAL_ENTITY_TYPES: &[&str] = &[
+    "person",
+    "organization",
+    "project",
+    "system",
+    "technology",
+    "concept",
+    "location",
+    "product",
+    "health",
+    "event",
+];
+
+/// Normalize and validate a `memory_type` into the bounded canonical taxonomy.
+pub fn normalize_memory_type(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match normalized.as_str() {
+        "personal_fact" | "personal" | "fact" | "bio" | "biography" | "profile" => {
+            Some("personal_fact")
+        }
+        "preference" | "pref" | "taste" | "habit" | "style" => Some("preference"),
+        "project_fact" | "project" | "architecture" | "work" => Some("project_fact"),
+        "ongoing_state" | "state" | "status" | "goal" | "plan" | "todo" | "current_state" => {
+            Some("ongoing_state")
+        }
+        "decision" | "choice" | "resolution" | "policy" => Some("decision"),
+        "reference" | "ref" | "doc" | "documentation" | "note" | "knowledge" => Some("reference"),
+        _ => None,
+    }
+}
+
+/// Strictly normalize an `entity_type` into the bounded canonical taxonomy.
+/// Returns `None` for unrecognized values so MCP callers receive clear validation errors.
+pub fn normalize_entity_type(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match normalized.as_str() {
+        "person" | "people" | "individual" | "author" | "contact" | "doctor" | "family" => {
+            Some("person")
+        }
+        "organization" | "org" | "company" | "business" | "brand" | "organization_brand"
+        | "retailer" | "store" | "team" | "institution" | "agency" | "vendor" => {
+            Some("organization")
+        }
+        "project" | "repo" | "repository" | "initiative" | "codebase" | "workspace" => {
+            Some("project")
+        }
+        "system" | "service" | "platform" | "application" | "app" | "software"
+        | "software_system" | "database" | "infrastructure" => Some("system"),
+        "technology" | "tech" | "tool" | "language" | "framework" | "library" | "protocol"
+        | "api" | "model" | "hardware" | "device" | "standard" | "quality_standard" => {
+            Some("technology")
+        }
+        "concept" | "topic" | "idea" | "methodology" | "domain" | "principle" => Some("concept"),
+        "location" | "place" | "city" | "country" | "region" | "address" | "venue" => {
+            Some("location")
+        }
+        "product"
+        | "food_product"
+        | "food_product_or_source"
+        | "food_source"
+        | "product_or_ingredient"
+        | "item"
+        | "book"
+        | "media" => Some("product"),
+        "health"
+        | "medical_condition"
+        | "condition"
+        | "symptom"
+        | "medication"
+        | "medication_or_brand_name_mention"
+        | "supplement"
+        | "supplement_form"
+        | "biomarker"
+        | "laboratory_marker"
+        | "training_type"
+        | "exercise_program"
+        | "exercise_type"
+        | "procedure" => Some("health"),
+        "event" | "meeting" | "trip" | "conference" | "milestone" | "incident" => Some("event"),
+        _ => None,
+    }
+}
+
+/// Lossy entity-type normalization for LLM extraction cleanup, defaulting unknown
+/// categories to `"concept"`.
+pub fn canonicalize_entity_type_lossy(raw: &str) -> &'static str {
+    normalize_entity_type(raw).unwrap_or("concept")
+}
+
+/// Unicode-aware, punctuation-preserving normalization for canonical entity lookup
+/// and key generation. Preserves meaningful technical/name symbols (`+`, `#`, `.`,
+/// `&`, `/`, `-`, `_`) while collapsing whitespace and lowercasing Unicode so
+/// distinct entities like `C++` vs `C#` or non-ASCII names never collide.
+pub fn normalize_entity_lookup_key(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut previous_was_space = true;
+    for ch in value.trim().chars().flat_map(char::to_lowercase) {
+        if ch.is_whitespace() {
+            if !previous_was_space {
+                normalized.push(' ');
+                previous_was_space = true;
+            }
+        } else if ch.is_alphanumeric()
+            || matches!(ch, '+' | '#' | '.' | '&' | '/' | '-' | '_' | '\'')
+        {
+            normalized.push(ch);
+            previous_was_space = false;
+        } else if !previous_was_space {
+            normalized.push(' ');
+            previous_was_space = true;
+        }
+    }
+    normalized.trim().to_string()
+}
+
+/// Construct the canonical `entity:<name>:<type>` key shared by extraction and
+/// agent writeback.
+pub fn canonical_entity_key(display_name: &str, canonical_entity_type: &str) -> String {
+    let normalized_name = normalize_entity_lookup_key(display_name);
+    let normalized_type = normalize_entity_lookup_key(canonical_entity_type);
+    format!("entity:{normalized_name}:{normalized_type}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OriginKind {
     Explicit,
     Deterministic,
@@ -607,9 +856,21 @@ impl OriginKind {
             OriginKind::AgentContributed => "agent_contributed",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "explicit" => Some(Self::Explicit),
+            "deterministic" => Some(Self::Deterministic),
+            "inferred" => Some(Self::Inferred),
+            "user_confirmed" => Some(Self::UserConfirmed),
+            "agent_contributed" => Some(Self::AgentContributed),
+            _ => None,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ObjectStatus {
     Active,
     Superseded,
@@ -643,6 +904,7 @@ impl ObjectStatus {
 pub enum ScopeType {
     Artifact,
     Segment,
+    Global,
 }
 
 impl ScopeType {
@@ -650,6 +912,7 @@ impl ScopeType {
         match self {
             ScopeType::Artifact => "artifact",
             ScopeType::Segment => "segment",
+            ScopeType::Global => "global",
         }
     }
 
@@ -657,6 +920,7 @@ impl ScopeType {
         match value {
             "artifact" => Some(Self::Artifact),
             "segment" => Some(Self::Segment),
+            "global" => Some(Self::Global),
             _ => None,
         }
     }
@@ -834,11 +1098,11 @@ pub struct ImportedNoteMetadataWriteSet {
 }
 
 /// Data required to create one oa_enrichment_job row.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NewEnrichmentJob {
     pub job_id: String,
-    /// FK to oa_artifact
-    pub artifact_id: String,
+    /// Optional FK to oa_artifact; `None` for global object-level jobs.
+    pub artifact_id: Option<String>,
     pub job_type: JobType,
     pub enrichment_tier: EnrichmentTier,
     pub spawned_by_job_id: Option<String>,
@@ -880,7 +1144,8 @@ pub struct PersistedEnrichmentBatch {
 #[derive(Debug)]
 pub struct NewDerivationRun {
     pub derivation_run_id: String,
-    pub artifact_id: String,
+    /// Optional FK to oa_artifact; `None` for global derivation/writeback runs.
+    pub artifact_id: Option<String>,
     pub job_id: Option<String>,
     pub run_type: DerivationRunType,
     pub pipeline_name: String,
@@ -896,16 +1161,30 @@ pub struct NewDerivationRun {
     pub error_message: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct SummaryObjectJson {
-    pub summary_kind: Option<String>,
-    pub summary_version: Option<String>,
+/// Many-to-many evidence/provenance record linking a derived object (such as a
+/// canonical global entity) to a supporting artifact and derivation run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewObjectSupport {
+    pub support_id: String,
+    pub derived_object_id: String,
+    pub artifact_id: String,
+    pub derivation_run_id: String,
+    pub segment_id: Option<String>,
+    pub origin_kind: OriginKind,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct ClassificationObjectJson {
+pub struct ClassificationTag {
     pub classification_type: String,
     pub classification_value: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SummaryObjectJson {
+    pub summary_kind: Option<String>,
+    pub summary_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classifications: Vec<ClassificationTag>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -915,16 +1194,6 @@ pub struct MemoryObjectJson {
     pub memory_type: String,
     pub memory_scope: ScopeType,
     pub memory_scope_value: String,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-pub struct RelationshipObjectJson {
-    pub relationship_type: String,
-    pub subject_key: String,
-    pub object_key: String,
-    pub support_label: String,
-    pub supersedes_relationship_object_id: Option<String>,
-    pub contradicts_relationship_object_id: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -941,20 +1210,10 @@ pub enum DerivedObjectPayload {
         body_text: String,
         object_json: Option<SummaryObjectJson>,
     },
-    Classification {
-        title: Option<String>,
-        body_text: Option<String>,
-        object_json: ClassificationObjectJson,
-    },
     Memory {
         title: Option<String>,
         body_text: String,
         object_json: MemoryObjectJson,
-    },
-    Relationship {
-        title: Option<String>,
-        body_text: String,
-        object_json: RelationshipObjectJson,
     },
     Entity {
         title: Option<String>,
@@ -967,9 +1226,7 @@ impl DerivedObjectPayload {
     pub fn derived_object_type(&self) -> DerivedObjectType {
         match self {
             DerivedObjectPayload::Summary { .. } => DerivedObjectType::Summary,
-            DerivedObjectPayload::Classification { .. } => DerivedObjectType::Classification,
             DerivedObjectPayload::Memory { .. } => DerivedObjectType::Memory,
-            DerivedObjectPayload::Relationship { .. } => DerivedObjectType::Relationship,
             DerivedObjectPayload::Entity { .. } => DerivedObjectType::Entity,
         }
     }
@@ -977,9 +1234,7 @@ impl DerivedObjectPayload {
     pub fn title(&self) -> Option<&str> {
         match self {
             DerivedObjectPayload::Summary { title, .. }
-            | DerivedObjectPayload::Classification { title, .. }
             | DerivedObjectPayload::Memory { title, .. }
-            | DerivedObjectPayload::Relationship { title, .. }
             | DerivedObjectPayload::Entity { title, .. } => title.as_deref(),
         }
     }
@@ -988,9 +1243,7 @@ impl DerivedObjectPayload {
         match self {
             DerivedObjectPayload::Summary { body_text, .. }
             | DerivedObjectPayload::Memory { body_text, .. }
-            | DerivedObjectPayload::Relationship { body_text, .. }
             | DerivedObjectPayload::Entity { body_text, .. } => Some(body_text.as_str()),
-            DerivedObjectPayload::Classification { body_text, .. } => body_text.as_deref(),
         }
     }
 
@@ -999,18 +1252,22 @@ impl DerivedObjectPayload {
             DerivedObjectPayload::Summary { object_json, .. } => object_json
                 .as_ref()
                 .map(|value| serde_json::to_string(value).expect("summary payload serializable")),
-            DerivedObjectPayload::Classification { object_json, .. } => Some(
-                serde_json::to_string(object_json).expect("classification payload serializable"),
-            ),
             DerivedObjectPayload::Memory { object_json, .. } => {
                 Some(serde_json::to_string(object_json).expect("memory payload serializable"))
-            }
-            DerivedObjectPayload::Relationship { object_json, .. } => {
-                Some(serde_json::to_string(object_json).expect("relationship payload serializable"))
             }
             DerivedObjectPayload::Entity { object_json, .. } => {
                 Some(serde_json::to_string(object_json).expect("entity payload serializable"))
             }
+        }
+    }
+
+    pub fn classifications(&self) -> &[ClassificationTag] {
+        match self {
+            DerivedObjectPayload::Summary {
+                object_json: Some(json),
+                ..
+            } => &json.classifications,
+            _ => &[],
         }
     }
 
@@ -1041,7 +1298,8 @@ impl DerivedObjectPayload {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewDerivedObject {
     pub derived_object_id: String,
-    pub artifact_id: String,
+    /// Optional FK to oa_artifact; `None` for `ScopeType::Global` canonical objects.
+    pub artifact_id: Option<String>,
     pub derivation_run_id: String,
     pub origin_kind: OriginKind,
     pub object_status: ObjectStatus,
@@ -1049,14 +1307,17 @@ pub struct NewDerivedObject {
     pub confidence_label: Option<String>,
     pub scope_type: ScopeType,
     pub scope_id: String,
-    pub supersedes_derived_object_id: Option<String>,
+    /// Optional real-world factual validity window (distinct from DB revision state).
+    pub valid_from: Option<SourceTimestamp>,
+    pub valid_to: Option<SourceTimestamp>,
     pub payload: DerivedObjectPayload,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewDerivedObjectEmbedding {
     pub derived_object_id: String,
-    pub artifact_id: String,
+    pub artifact_id: Option<String>,
+    pub scope_type: ScopeType,
     pub derived_object_type: DerivedObjectType,
     pub provider_name: String,
     pub model_name: String,
@@ -1136,6 +1397,38 @@ impl ArtifactExtractPayload {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ObjectReconcilePayload {
+    pub schema_version: String,
+    pub derived_object_id: String,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    pub derived_object_type: DerivedObjectType,
+}
+
+impl ObjectReconcilePayload {
+    pub fn new_v1(
+        derived_object_id: &str,
+        artifact_id: Option<&str>,
+        derived_object_type: DerivedObjectType,
+    ) -> Self {
+        Self {
+            schema_version: "1".to_string(),
+            derived_object_id: derived_object_id.to_string(),
+            artifact_id: artifact_id.map(str::to_string),
+            derived_object_type,
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("ObjectReconcilePayload is serializable")
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ArtifactReconcilePayload {
     pub schema_version: String,
     pub artifact_id: String,
@@ -1147,9 +1440,17 @@ pub struct ArtifactReconcilePayload {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct DerivedObjectEmbeddingItem {
     pub derived_object_id: String,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
+    #[serde(default = "default_artifact_scope_type")]
+    pub scope_type: ScopeType,
     pub derived_object_type: String,
     pub title: Option<String>,
     pub body_text: String,
+}
+
+fn default_artifact_scope_type() -> ScopeType {
+    ScopeType::Artifact
 }
 
 impl DerivedObjectEmbeddingItem {
@@ -1169,15 +1470,16 @@ impl DerivedObjectEmbeddingItem {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct DerivedObjectEmbeddingPayload {
     pub schema_version: String,
-    pub artifact_id: String,
+    #[serde(default)]
+    pub artifact_id: Option<String>,
     pub objects: Vec<DerivedObjectEmbeddingItem>,
 }
 
 impl DerivedObjectEmbeddingPayload {
-    pub fn new_v1(artifact_id: &str, objects: Vec<DerivedObjectEmbeddingItem>) -> Self {
+    pub fn new_v1(artifact_id: Option<&str>, objects: Vec<DerivedObjectEmbeddingItem>) -> Self {
         Self {
             schema_version: "1".to_string(),
-            artifact_id: artifact_id.to_string(),
+            artifact_id: artifact_id.map(str::to_string),
             objects,
         }
     }
@@ -1227,7 +1529,7 @@ impl ArtifactReconcilePayload {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedJob {
     pub job_id: String,
-    pub artifact_id: String,
+    pub artifact_id: Option<String>,
     pub job_type: JobType,
     pub enrichment_tier: EnrichmentTier,
     pub spawned_by_job_id: Option<String>,
@@ -1319,7 +1621,7 @@ pub struct TimelineFilters {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct LoadedArtifactRecord {
     pub artifact_id: String,
-    pub import_id: String,
+    pub import_id: Option<String>,
     pub artifact_class: ArtifactClass,
     pub source_type: SourceType,
     pub title: Option<String>,

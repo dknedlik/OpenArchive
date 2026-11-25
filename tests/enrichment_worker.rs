@@ -160,6 +160,8 @@ fn test_worker_fails_job_when_factory_rejects_claimed_tier() {
             state_store: state_store_trait,
             derived_store: derived_store_trait,
             cross_artifact_store: None,
+            lookup_store: None,
+            writeback_store: None,
             embedding_store: None,
             embedding_provider: None,
         },
@@ -201,6 +203,8 @@ fn test_worker_reschedules_quota_failures_without_consuming_attempts() {
             state_store: state_store_trait,
             derived_store: derived_store_trait,
             cross_artifact_store: None,
+            lookup_store: None,
+            writeback_store: None,
             embedding_store: None,
             embedding_provider: None,
         },
@@ -333,7 +337,7 @@ fn test_entity_only_reconciliation_runs_processor() {
     let extraction_result_id = "extract-entity-only";
     let claimed_job = ClaimedJob {
         job_id: "job-reconcile-1".to_string(),
-        artifact_id: "artifact-1".to_string(),
+        artifact_id: Some("artifact-1".to_string()),
         job_type: JobType::ArtifactReconcile,
         enrichment_tier: EnrichmentTier::Default,
         spawned_by_job_id: Some("job-retrieve-1".to_string()),
@@ -392,6 +396,8 @@ fn test_entity_only_reconciliation_runs_processor() {
             state_store: state_store.clone(),
             derived_store: derived_store.clone(),
             cross_artifact_store: None,
+            lookup_store: None,
+            writeback_store: None,
             embedding_store: None,
             embedding_provider: None,
         },
@@ -418,21 +424,27 @@ fn test_entity_only_reconciliation_runs_processor() {
     );
     let attempts = derived_store.attempts.lock().unwrap();
     assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].objects.len(), 2);
-    let attached_entity = attempts[0]
-        .objects
+    // Attached canonical entity reuses existing ID "entity-1" instead of
+    // duplicating an entity row; Summary + support + About link are emitted.
+    assert_eq!(attempts[0].objects.len(), 1);
+    let summary = &attempts[0].objects[0].object;
+    assert_eq!(
+        summary.payload.derived_object_type(),
+        open_archive::storage::types::DerivedObjectType::Summary
+    );
+    assert!(attempts[0]
+        .supports
         .iter()
-        .find(|object| {
-            object.object.payload.derived_object_type()
-                == open_archive::storage::types::DerivedObjectType::Entity
-        })
-        .expect("attached entity should be persisted directly");
+        .any(|s| s.derived_object_id == "entity-1" && s.artifact_id == "artifact-1"));
     assert_eq!(attempts[0].archive_links.len(), 1);
     assert_eq!(
         attempts[0].archive_links[0].source_object_id,
-        attached_entity.object.derived_object_id
+        summary.derived_object_id
     );
-    assert_eq!(attempts[0].archive_links[0].link_type, "same_as");
+    assert_eq!(
+        attempts[0].archive_links[0].link_type,
+        open_archive::storage::ArchiveLinkType::About
+    );
     assert_eq!(attempts[0].archive_links[0].target_object_id, "entity-1");
     assert_eq!(
         attempts[0].archive_links[0].contributed_by.as_deref(),
@@ -460,7 +472,7 @@ fn valid_claimed_job() -> ClaimedJob {
     );
     ClaimedJob {
         job_id: "job-1".to_string(),
-        artifact_id: "artifact-1".to_string(),
+        artifact_id: Some("artifact-1".to_string()),
         job_type: JobType::ArtifactExtract,
         enrichment_tier: EnrichmentTier::Default,
         spawned_by_job_id: None,
@@ -757,7 +769,7 @@ impl FixedReadStore {
             loaded: Some(LoadedArtifactForEnrichment {
                 artifact: LoadedArtifactRecord {
                     artifact_id: "artifact-1".to_string(),
-                    import_id: "import-1".to_string(),
+                    import_id: Some("import-1".to_string()),
                     artifact_class: open_archive::storage::ArtifactClass::Conversation,
                     source_type: SourceType::ChatGptExport,
                     title: Some("Test artifact".to_string()),

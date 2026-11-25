@@ -19,7 +19,8 @@ CREATE TABLE oa_import (
             'gemini_takeout',
             'text_file',
             'markdown_file',
-            'obsidian_vault'
+            'obsidian_vault',
+            'mcp_live'
         )
     ),
     import_status TEXT NOT NULL CHECK (
@@ -41,7 +42,7 @@ CREATE INDEX ix_oa_import_source_content_hash ON oa_import(source_content_hash);
 
 CREATE TABLE oa_artifact (
     artifact_id TEXT PRIMARY KEY,
-    import_id TEXT NOT NULL REFERENCES oa_import(import_id),
+    import_id TEXT REFERENCES oa_import(import_id),
     artifact_class TEXT NOT NULL CHECK (artifact_class IN ('conversation', 'document')),
     source_type TEXT NOT NULL CHECK (
         source_type IN (
@@ -51,7 +52,8 @@ CREATE TABLE oa_artifact (
             'gemini_takeout',
             'text_file',
             'markdown_file',
-            'obsidian_vault'
+            'obsidian_vault',
+            'mcp_live'
         )
     ),
     artifact_status TEXT NOT NULL CHECK (artifact_status IN ('captured', 'normalized', 'failed')),
@@ -60,6 +62,7 @@ CREATE TABLE oa_artifact (
     ),
     source_conversation_key TEXT,
     source_conversation_hash TEXT NOT NULL,
+    session_key TEXT,
     title TEXT,
     created_at_source TEXT,
     captured_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -77,6 +80,8 @@ CREATE INDEX ix_oa_artifact_import_id ON oa_artifact(import_id);
 CREATE INDEX ix_oa_artifact_enrichment_status ON oa_artifact(enrichment_status);
 CREATE INDEX ix_oa_artifact_captured_at ON oa_artifact(captured_at);
 CREATE INDEX ix_oa_artifact_source_conversation_key ON oa_artifact(source_conversation_key);
+CREATE UNIQUE INDEX ux_oa_artifact_session_key
+    ON oa_artifact(session_key) WHERE session_key IS NOT NULL;
 
 CREATE TABLE oa_conversation_participant (
     participant_id TEXT PRIMARY KEY,
@@ -122,9 +127,9 @@ CREATE INDEX ix_oa_segment_participant_id ON oa_segment(participant_id);
 
 CREATE TABLE oa_enrichment_job (
     job_id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES oa_artifact(artifact_id) ON DELETE CASCADE,
+    artifact_id TEXT REFERENCES oa_artifact(artifact_id) ON DELETE CASCADE,
     job_type TEXT NOT NULL CHECK (
-        job_type IN ('artifact_preprocess', 'artifact_extract', 'artifact_reconcile', 'derived_object_embed')
+        job_type IN ('artifact_preprocess', 'artifact_extract', 'artifact_reconcile', 'object_reconcile', 'derived_object_embed')
     ),
     job_status TEXT NOT NULL CHECK (
         job_status IN ('pending', 'running', 'completed', 'partial', 'failed', 'retryable')
@@ -158,8 +163,8 @@ CREATE INDEX ix_oa_enrichment_job_spawned_by
 
 CREATE TABLE oa_derivation_run (
     derivation_run_id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES oa_artifact(artifact_id) ON DELETE CASCADE,
-    job_id TEXT REFERENCES oa_enrichment_job(job_id),
+    artifact_id TEXT REFERENCES oa_artifact(artifact_id) ON DELETE SET NULL,
+    job_id TEXT REFERENCES oa_enrichment_job(job_id) ON DELETE SET NULL,
     run_type TEXT NOT NULL CHECK (
         run_type IN (
             'artifact_extraction',
@@ -187,10 +192,10 @@ CREATE INDEX ix_oa_derivation_run_job_id ON oa_derivation_run(job_id);
 
 CREATE TABLE oa_derived_object (
     derived_object_id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES oa_artifact(artifact_id) ON DELETE CASCADE,
+    artifact_id TEXT REFERENCES oa_artifact(artifact_id) ON DELETE CASCADE,
     derivation_run_id TEXT NOT NULL REFERENCES oa_derivation_run(derivation_run_id),
     derived_object_type TEXT NOT NULL CHECK (
-        derived_object_type IN ('summary', 'classification', 'memory', 'relationship', 'entity')
+        derived_object_type IN ('summary', 'memory', 'entity')
     ),
     origin_kind TEXT NOT NULL CHECK (
         origin_kind IN ('explicit', 'deterministic', 'inferred', 'user_confirmed', 'agent_contributed')
@@ -198,15 +203,24 @@ CREATE TABLE oa_derived_object (
     object_status TEXT NOT NULL CHECK (object_status IN ('active', 'superseded', 'failed', 'rejected')),
     confidence_score REAL,
     confidence_label TEXT,
-    scope_type TEXT NOT NULL CHECK (scope_type IN ('artifact', 'segment')),
+    scope_type TEXT NOT NULL CHECK (scope_type IN ('artifact', 'segment', 'global')),
     scope_id TEXT NOT NULL,
     title TEXT,
     body_text TEXT,
     object_json TEXT,
-    supersedes_derived_object_id TEXT REFERENCES oa_derived_object(derived_object_id),
+    valid_from TEXT,
+    valid_to TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     candidate_key TEXT GENERATED ALWAYS AS (json_extract(object_json, '$.candidate_key')) STORED,
-    CHECK (confidence_score IS NULL OR (confidence_score >= 0.0 AND confidence_score <= 1.0))
+    CHECK (confidence_score IS NULL OR (confidence_score >= 0.0 AND confidence_score <= 1.0)),
+    CHECK (
+        (derived_object_type = 'entity' AND scope_type = 'global' AND artifact_id IS NULL) OR
+        (derived_object_type = 'memory' AND scope_type IN ('artifact', 'segment') AND artifact_id IS NOT NULL) OR
+        (derived_object_type = 'summary' AND (
+            (scope_type = 'global' AND artifact_id IS NULL) OR
+            (scope_type IN ('artifact', 'segment') AND artifact_id IS NOT NULL)
+        ))
+    )
 );
 
 CREATE INDEX ix_oa_derived_object_artifact_id ON oa_derived_object(artifact_id);
@@ -214,26 +228,75 @@ CREATE INDEX ix_oa_derived_object_run_id ON oa_derived_object(derivation_run_id)
 CREATE INDEX ix_oa_derived_object_type ON oa_derived_object(derived_object_type);
 CREATE INDEX ix_oa_derived_object_candidate_key
     ON oa_derived_object(candidate_key) WHERE candidate_key IS NOT NULL;
+CREATE UNIQUE INDEX ux_oa_derived_object_global_entity_key
+    ON oa_derived_object(candidate_key)
+    WHERE derived_object_type = 'entity'
+      AND scope_type = 'global'
+      AND object_status = 'active'
+      AND candidate_key IS NOT NULL
+      AND candidate_key <> '';
+
+CREATE TABLE oa_object_support (
+    support_id TEXT PRIMARY KEY,
+    derived_object_id TEXT NOT NULL REFERENCES oa_derived_object(derived_object_id) ON DELETE CASCADE,
+    artifact_id TEXT NOT NULL REFERENCES oa_artifact(artifact_id) ON DELETE CASCADE,
+    derivation_run_id TEXT NOT NULL REFERENCES oa_derivation_run(derivation_run_id),
+    segment_id TEXT REFERENCES oa_segment(segment_id) ON DELETE SET NULL,
+    origin_kind TEXT NOT NULL CHECK (
+        origin_kind IN ('explicit', 'deterministic', 'inferred', 'user_confirmed', 'agent_contributed')
+    ),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (derived_object_id, artifact_id, origin_kind)
+);
+
+CREATE INDEX ix_oa_object_support_object_id ON oa_object_support(derived_object_id);
+CREATE INDEX ix_oa_object_support_artifact_id ON oa_object_support(artifact_id);
+CREATE INDEX ix_oa_object_support_run_id ON oa_object_support(derivation_run_id);
 
 CREATE TABLE oa_archive_link (
     archive_link_id TEXT PRIMARY KEY,
-    source_object_id TEXT NOT NULL REFERENCES oa_derived_object(derived_object_id),
-    target_object_id TEXT NOT NULL REFERENCES oa_derived_object(derived_object_id),
+    source_object_id TEXT NOT NULL REFERENCES oa_derived_object(derived_object_id) ON DELETE CASCADE,
+    target_object_id TEXT NOT NULL REFERENCES oa_derived_object(derived_object_id) ON DELETE CASCADE,
     link_type TEXT NOT NULL CHECK (
-        link_type IN ('same_as', 'continues', 'contradicts', 'same_topic', 'refers_to')
+        link_type IN ('supersedes', 'contradicts', 'supports', 'refines', 'about', 'part_of', 'depends_on', 'related_to')
     ),
+    predicate TEXT,
     confidence_score REAL,
     rationale TEXT,
     origin_kind TEXT NOT NULL DEFAULT 'agent_contributed',
     contributed_by TEXT,
+    valid_from TEXT,
+    valid_to TEXT,
+    invalidated_at TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-    UNIQUE (source_object_id, target_object_id, link_type),
     CHECK (source_object_id <> target_object_id)
 );
 
+CREATE UNIQUE INDEX ux_oa_archive_link_active
+    ON oa_archive_link(source_object_id, target_object_id, link_type)
+    WHERE invalidated_at IS NULL;
+CREATE UNIQUE INDEX ux_oa_archive_link_supersedes_target
+    ON oa_archive_link(target_object_id)
+    WHERE link_type = 'supersedes' AND invalidated_at IS NULL;
 CREATE INDEX ix_oa_archive_link_source ON oa_archive_link(source_object_id);
 CREATE INDEX ix_oa_archive_link_target ON oa_archive_link(target_object_id);
 CREATE INDEX ix_oa_archive_link_type ON oa_archive_link(link_type);
+
+CREATE TABLE oa_link_support (
+    link_support_id TEXT PRIMARY KEY,
+    archive_link_id TEXT NOT NULL REFERENCES oa_archive_link(archive_link_id) ON DELETE CASCADE,
+    artifact_id TEXT NOT NULL REFERENCES oa_artifact(artifact_id) ON DELETE CASCADE,
+    derivation_run_id TEXT NOT NULL REFERENCES oa_derivation_run(derivation_run_id),
+    origin_kind TEXT NOT NULL CHECK (
+        origin_kind IN ('explicit', 'deterministic', 'inferred', 'user_confirmed', 'agent_contributed')
+    ),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (archive_link_id, artifact_id, origin_kind)
+);
+
+CREATE INDEX ix_oa_link_support_link_id ON oa_link_support(archive_link_id);
+CREATE INDEX ix_oa_link_support_artifact_id ON oa_link_support(artifact_id);
+CREATE INDEX ix_oa_link_support_run_id ON oa_link_support(derivation_run_id);
 
 CREATE TABLE oa_artifact_extraction_result (
     extraction_result_id TEXT PRIMARY KEY,
@@ -407,19 +470,6 @@ CREATE INDEX ix_oa_artifact_link_source ON oa_artifact_link(source_artifact_id);
 CREATE INDEX ix_oa_artifact_link_target ON oa_artifact_link(target_artifact_id);
 CREATE INDEX ix_oa_artifact_link_type ON oa_artifact_link(link_type);
 
-CREATE TABLE oa_context_pack_cache (
-    context_pack_id TEXT PRIMARY KEY,
-    artifact_id TEXT NOT NULL REFERENCES oa_artifact(artifact_id) ON DELETE CASCADE,
-    pack_type TEXT NOT NULL CHECK (pack_type = 'conversation_resume'),
-    pack_status TEXT NOT NULL CHECK (pack_status IN ('active', 'stale')),
-    request_hash TEXT NOT NULL,
-    pack_json TEXT NOT NULL,
-    derivation_run_id TEXT NOT NULL REFERENCES oa_derivation_run(derivation_run_id),
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-    expires_at TEXT,
-    UNIQUE (artifact_id, pack_type, request_hash)
-);
-
 CREATE VIRTUAL TABLE oa_artifact_fts USING fts5(
     title,
     content='oa_artifact',
@@ -437,8 +487,7 @@ CREATE VIRTUAL TABLE oa_segment_fts USING fts5(
 CREATE VIRTUAL TABLE oa_derived_object_fts USING fts5(
     title,
     body_text,
-    content='oa_derived_object',
-    content_rowid='rowid',
+    classifications_text,
     tokenize='unicode61'
 );
 
@@ -465,12 +514,26 @@ CREATE TRIGGER oa_segment_fts_au AFTER UPDATE ON oa_segment BEGIN
 END;
 
 CREATE TRIGGER oa_derived_object_fts_ai AFTER INSERT ON oa_derived_object BEGIN
-  INSERT INTO oa_derived_object_fts(rowid, title, body_text) VALUES (new.rowid, new.title, new.body_text);
+  INSERT INTO oa_derived_object_fts(rowid, title, body_text, classifications_text)
+  VALUES (
+    new.rowid,
+    new.title,
+    new.body_text,
+    COALESCE((SELECT group_concat(json_extract(value, '$.classification_value'), ' ')
+              FROM json_each(COALESCE(json_extract(new.object_json, '$.classifications'), '[]'))), '')
+  );
 END;
 CREATE TRIGGER oa_derived_object_fts_ad AFTER DELETE ON oa_derived_object BEGIN
-  INSERT INTO oa_derived_object_fts(oa_derived_object_fts, rowid, title, body_text) VALUES('delete', old.rowid, old.title, old.body_text);
+  DELETE FROM oa_derived_object_fts WHERE rowid = old.rowid;
 END;
 CREATE TRIGGER oa_derived_object_fts_au AFTER UPDATE ON oa_derived_object BEGIN
-  INSERT INTO oa_derived_object_fts(oa_derived_object_fts, rowid, title, body_text) VALUES('delete', old.rowid, old.title, old.body_text);
-  INSERT INTO oa_derived_object_fts(rowid, title, body_text) VALUES (new.rowid, new.title, new.body_text);
+  DELETE FROM oa_derived_object_fts WHERE rowid = old.rowid;
+  INSERT INTO oa_derived_object_fts(rowid, title, body_text, classifications_text)
+  VALUES (
+    new.rowid,
+    new.title,
+    new.body_text,
+    COALESCE((SELECT group_concat(json_extract(value, '$.classification_value'), ' ')
+              FROM json_each(COALESCE(json_extract(new.object_json, '$.classifications'), '[]'))), '')
+  );
 END;

@@ -6,8 +6,8 @@ mod fixtures;
 use open_archive::config::PostgresConfig;
 use open_archive::migrations;
 use open_archive::storage::{
-    ArchiveSearchReadStore, ArtifactContextPackReadStore, ArtifactDetailReadStore,
-    ImportWriteStore, PostgresImportWriteStore, PostgresRetrievalReadStore, SearchCandidateKind,
+    ArchiveSearchReadStore, ArtifactDetailReadStore, ImportWriteStore, PostgresImportWriteStore,
+    PostgresRetrievalReadStore, SearchCandidateKind,
 };
 use postgres::NoTls;
 use std::sync::OnceLock;
@@ -103,22 +103,27 @@ fn postgres_retrieval_read_models_load_search_detail_and_context_material() {
         )
         .expect("search should succeed");
     assert!(!search_hits.is_empty());
-    assert!(search_hits.iter().any(|hit| hit.artifact_id == artifact_id));
+    assert!(search_hits
+        .iter()
+        .any(|hit| hit.artifact_id.as_deref() == Some(artifact_id.as_str())));
 
     let detail = read_store
-        .load_artifact_detail(&artifact_id)
+        .load_artifact_detail(&artifact_id, true)
         .expect("detail should load")
         .expect("detail record should exist");
     assert_eq!(detail.artifact.artifact_id, artifact_id);
+    assert_eq!(detail.segment_count, 3);
     assert_eq!(detail.segments.len(), 3);
     assert!(!detail.derived_objects.is_empty());
 
-    let context = read_store
-        .load_artifact_context_pack_material(&artifact_id)
-        .expect("context material should load")
-        .expect("context material should exist");
-    assert_eq!(context.artifact.artifact_id, artifact_id);
-    assert!(!context.derived_objects.is_empty());
+    let compact = read_store
+        .load_artifact_detail(&artifact_id, false)
+        .expect("compact detail should load")
+        .expect("compact detail record should exist");
+    assert_eq!(compact.artifact.artifact_id, artifact_id);
+    assert_eq!(compact.segment_count, 3);
+    assert!(compact.segments.is_empty());
+    assert!(!compact.derived_objects.is_empty());
 }
 
 #[test]

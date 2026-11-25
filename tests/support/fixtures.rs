@@ -1,13 +1,13 @@
 use open_archive::config::PostgresConfig;
 use open_archive::object_store::StoredObject;
 use open_archive::storage::{
-    ArtifactClass, ArtifactExtractPayload, ArtifactStatus, ClassificationObjectJson,
-    DerivationRunStatus, DerivationRunType, DerivedMetadataWriteStore, DerivedObjectPayload,
-    EnrichmentStatus, ImportStatus, InputScopeType, JobStatus, JobType, MemoryObjectJson,
-    NewArtifact, NewDerivationRun, NewDerivedObject, NewEnrichmentJob, NewImport,
-    NewImportObjectRef, NewParticipant, NewSegment, ObjectStatus, OriginKind, ParticipantRole,
-    PayloadFormat, ScopeType, SegmentType, SourceType, SummaryObjectJson, VisibilityStatus,
-    WriteArtifactSet, WriteDerivationAttempt, WriteDerivedObject, WriteImportSet,
+    ArtifactClass, ArtifactExtractPayload, ArtifactStatus, ClassificationTag, DerivationRunStatus,
+    DerivationRunType, DerivedMetadataWriteStore, DerivedObjectPayload, EnrichmentStatus,
+    ImportStatus, InputScopeType, JobStatus, JobType, MemoryObjectJson, NewArtifact,
+    NewDerivationRun, NewDerivedObject, NewEnrichmentJob, NewImport, NewImportObjectRef,
+    NewParticipant, NewSegment, ObjectStatus, OriginKind, ParticipantRole, PayloadFormat,
+    ScopeType, SegmentType, SourceType, SummaryObjectJson, VisibilityStatus, WriteArtifactSet,
+    WriteDerivationAttempt, WriteDerivedObject, WriteImportSet,
 };
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,7 +202,7 @@ pub fn make_test_import_fixture_with_max_attempts(
             ],
             job: NewEnrichmentJob {
                 job_id: job_id.clone(),
-                artifact_id: artifact_id.clone(),
+                artifact_id: Some(artifact_id.clone()),
                 job_type: JobType::ArtifactExtract,
                 enrichment_tier: open_archive::storage::EnrichmentTier::Default,
                 spawned_by_job_id: None,
@@ -244,11 +244,11 @@ pub fn seed_postgres_stub_derivations(
         .write_derivation_attempt(WriteDerivationAttempt {
             run: NewDerivationRun {
                 derivation_run_id: derivation_run_id.clone(),
-                artifact_id: artifact_id.to_string(),
+                artifact_id: Some(artifact_id.to_string()),
                 job_id: Some(job_id.to_string()),
                 run_type: DerivationRunType::ArtifactExtraction,
                 pipeline_name: "test_pipeline".to_string(),
-                pipeline_version: "v1".to_string(),
+                pipeline_version: "v2".to_string(),
                 provider_name: Some("test".to_string()),
                 model_name: Some("stub".to_string()),
                 prompt_version: Some("v1".to_string()),
@@ -263,21 +263,23 @@ pub fn seed_postgres_stub_derivations(
                 WriteDerivedObject {
                     object: NewDerivedObject {
                         derived_object_id: summary_object_id.clone(),
-                        artifact_id: artifact_id.to_string(),
+                        artifact_id: Some(artifact_id.to_string()),
                         derivation_run_id: derivation_run_id.clone(),
-                        origin_kind: OriginKind::Explicit,
+                        origin_kind: OriginKind::Inferred,
                         object_status: ObjectStatus::Active,
                         confidence_score: Some(0.9),
                         confidence_label: Some("high".to_string()),
                         scope_type: ScopeType::Artifact,
                         scope_id: artifact_id.to_string(),
-                        supersedes_derived_object_id: None,
+                        valid_from: None,
+                        valid_to: None,
                         payload: DerivedObjectPayload::Summary {
                             title: Some("Summary".to_string()),
                             body_text: "Summary for retrieval testing".to_string(),
                             object_json: Some(SummaryObjectJson {
                                 summary_kind: Some("artifact_context_pack".to_string()),
-                                summary_version: Some("v1".to_string()),
+                                summary_version: Some("v2".to_string()),
+                                classifications: Vec::new(),
                             }),
                         },
                     },
@@ -285,21 +287,22 @@ pub fn seed_postgres_stub_derivations(
                 WriteDerivedObject {
                     object: NewDerivedObject {
                         derived_object_id: memory_object_id.clone(),
-                        artifact_id: artifact_id.to_string(),
+                        artifact_id: Some(artifact_id.to_string()),
                         derivation_run_id,
-                        origin_kind: OriginKind::Explicit,
+                        origin_kind: OriginKind::Inferred,
                         object_status: ObjectStatus::Active,
                         confidence_score: Some(0.8),
                         confidence_label: Some("medium".to_string()),
                         scope_type: ScopeType::Artifact,
                         scope_id: artifact_id.to_string(),
-                        supersedes_derived_object_id: None,
+                        valid_from: None,
+                        valid_to: None,
                         payload: DerivedObjectPayload::Memory {
                             title: Some("Memory".to_string()),
                             body_text: "Memory for retrieval testing".to_string(),
                             object_json: MemoryObjectJson {
                                 candidate_key: "seed-memory".to_string(),
-                                memory_type: "fact".to_string(),
+                                memory_type: "personal_fact".to_string(),
                                 memory_scope: ScopeType::Artifact,
                                 memory_scope_value: artifact_id.to_string(),
                             },
@@ -307,7 +310,10 @@ pub fn seed_postgres_stub_derivations(
                     },
                 },
             ],
+            supports: Vec::new(),
             archive_links: Vec::new(),
+            superseded_object_ids: Vec::new(),
+            embed_job: None,
         })
         .expect("seed derivation attempt");
 }
@@ -315,7 +321,6 @@ pub fn seed_postgres_stub_derivations(
 pub(super) struct FixtureDerivationAttemptSpec<'a> {
     pub run_id: &'a str,
     pub summary_id: &'a str,
-    pub classification_id: &'a str,
     pub memory_id: &'a str,
     pub pipeline_version: &'a str,
     pub provider_name: &'a str,
@@ -330,7 +335,6 @@ pub(super) fn fixture_derivation_attempt(
     let FixtureDerivationAttemptSpec {
         run_id,
         summary_id,
-        classification_id,
         memory_id,
         pipeline_version,
         provider_name,
@@ -340,7 +344,7 @@ pub(super) fn fixture_derivation_attempt(
     WriteDerivationAttempt {
         run: NewDerivationRun {
             derivation_run_id: run_id.to_string(),
-            artifact_id: fixture.artifact_id.clone(),
+            artifact_id: Some(fixture.artifact_id.clone()),
             job_id: Some(fixture.job_id.clone()),
             run_type: DerivationRunType::ArtifactReconciliation,
             pipeline_name: "fixture_pipeline".to_string(),
@@ -359,7 +363,7 @@ pub(super) fn fixture_derivation_attempt(
             WriteDerivedObject {
                 object: NewDerivedObject {
                     derived_object_id: summary_id.to_string(),
-                    artifact_id: fixture.artifact_id.clone(),
+                    artifact_id: Some(fixture.artifact_id.clone()),
                     derivation_run_id: run_id.to_string(),
                     origin_kind: OriginKind::Inferred,
                     object_status: ObjectStatus::Active,
@@ -367,43 +371,26 @@ pub(super) fn fixture_derivation_attempt(
                     confidence_label: Some("high".to_string()),
                     scope_type: ScopeType::Artifact,
                     scope_id: fixture.artifact_id.clone(),
-                    supersedes_derived_object_id: None,
+                    valid_from: None,
+                    valid_to: None,
                     payload: DerivedObjectPayload::Summary {
                         title: Some("conversation_summary".to_string()),
                         body_text: "This conversation covered setup and parting.".to_string(),
                         object_json: Some(SummaryObjectJson {
                             summary_kind: Some("conversation_resume".to_string()),
-                            summary_version: Some("1".to_string()),
+                            summary_version: Some("2".to_string()),
+                            classifications: vec![ClassificationTag {
+                                classification_type: "conversation_type".to_string(),
+                                classification_value: "greeting".to_string(),
+                            }],
                         }),
                     },
                 },
             },
             WriteDerivedObject {
                 object: NewDerivedObject {
-                    derived_object_id: classification_id.to_string(),
-                    artifact_id: fixture.artifact_id.clone(),
-                    derivation_run_id: run_id.to_string(),
-                    origin_kind: OriginKind::Deterministic,
-                    object_status: ObjectStatus::Active,
-                    confidence_score: Some(0.88),
-                    confidence_label: Some("medium".to_string()),
-                    scope_type: ScopeType::Artifact,
-                    scope_id: fixture.artifact_id.clone(),
-                    supersedes_derived_object_id: None,
-                    payload: DerivedObjectPayload::Classification {
-                        title: Some("conversation_type".to_string()),
-                        body_text: Some("Greeting and sign-off exchange".to_string()),
-                        object_json: ClassificationObjectJson {
-                            classification_type: "conversation_type".to_string(),
-                            classification_value: "greeting".to_string(),
-                        },
-                    },
-                },
-            },
-            WriteDerivedObject {
-                object: NewDerivedObject {
                     derived_object_id: memory_id.to_string(),
-                    artifact_id: fixture.artifact_id.clone(),
+                    artifact_id: Some(fixture.artifact_id.clone()),
                     derivation_run_id: run_id.to_string(),
                     origin_kind: OriginKind::Inferred,
                     object_status: ObjectStatus::Active,
@@ -411,7 +398,8 @@ pub(super) fn fixture_derivation_attempt(
                     confidence_label: Some("medium".to_string()),
                     scope_type: ScopeType::Segment,
                     scope_id: fixture.segment_ids[2].clone(),
-                    supersedes_derived_object_id: None,
+                    valid_from: None,
+                    valid_to: None,
                     payload: DerivedObjectPayload::Memory {
                         title: Some("closing_pattern".to_string()),
                         body_text: "The user closes the conversation politely.".to_string(),
@@ -425,7 +413,10 @@ pub(super) fn fixture_derivation_attempt(
                 },
             },
         ],
+        supports: Vec::new(),
         archive_links: Vec::new(),
+        superseded_object_ids: Vec::new(),
+        embed_job: None,
     }
 }
 
@@ -460,7 +451,6 @@ fn _touch_derivation_fixture_support(fixture: &TestImportFixture) {
             FixtureDerivationAttemptSpec {
                 run_id: "run",
                 summary_id: "summary",
-                classification_id: "classification",
                 memory_id: "memory",
                 pipeline_version: "v1",
                 provider_name: "provider",

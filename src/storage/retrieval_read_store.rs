@@ -1,7 +1,8 @@
 use crate::error::StorageResult;
 use crate::storage::types::{
-    ArtifactLinkRecord, DerivedObjectType, EnrichmentStatus, ImportedNoteLinkRecord,
-    ImportedNoteMetadata, ScopeType, SourceType,
+    ArchiveLinkType, ArtifactLinkRecord, ClassificationTag, DerivedObjectType, EnrichmentStatus,
+    ImportedNoteLinkRecord, ImportedNoteMetadata, LinkDirection, ObjectStatus, OriginKind,
+    ScopeType, SourceType,
 };
 use crate::ParticipantRole;
 
@@ -27,7 +28,7 @@ pub enum SearchCandidateKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveSearchCandidate {
-    pub artifact_id: String,
+    pub artifact_id: Option<String>,
     pub match_record_id: String,
     pub match_kind: SearchCandidateKind,
     pub snippet: String,
@@ -66,18 +67,29 @@ pub struct ArtifactDetailSegment {
     pub created_at_source: Option<String>,
 }
 
+/// Unified derived-object projection shared by artifact detail and context pack assembly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactDetailDerivedObject {
     pub derived_object_id: String,
     pub derived_object_type: DerivedObjectType,
+    pub origin_kind: OriginKind,
     pub title: Option<String>,
     pub body_text: Option<String>,
     pub confidence_score: Option<f64>,
+    pub scope_id: String,
+    pub scope_type: ScopeType,
+    pub candidate_key: Option<String>,
+    pub classifications: Vec<ClassificationTag>,
+    pub created_at: Option<String>,
+    pub valid_from: Option<String>,
+    pub valid_to: Option<String>,
 }
 
+/// Unified artifact detail + context pack read projection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArtifactDetailView {
     pub artifact: ArtifactDetailRecord,
+    pub segment_count: usize,
     pub segments: Vec<ArtifactDetailSegment>,
     pub imported_note_metadata: ImportedNoteMetadata,
     pub inbound_note_links: Vec<ImportedNoteLinkRecord>,
@@ -86,35 +98,14 @@ pub struct ArtifactDetailView {
 }
 
 pub trait ArtifactDetailReadStore: Send + Sync {
-    fn load_artifact_detail(&self, artifact_id: &str) -> StorageResult<Option<ArtifactDetailView>>;
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ArtifactContextDerivedObject {
-    pub derived_object_id: String,
-    pub derived_object_type: DerivedObjectType,
-    pub title: Option<String>,
-    pub body_text: Option<String>,
-    pub scope_id: String,
-    pub scope_type: ScopeType,
-    pub candidate_key: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ArtifactContextPackMaterial {
-    pub artifact: ArtifactDetailRecord,
-    pub segments: Vec<ArtifactDetailSegment>,
-    pub imported_note_metadata: ImportedNoteMetadata,
-    pub inbound_note_links: Vec<ImportedNoteLinkRecord>,
-    pub artifact_links: Vec<ArtifactLinkRecord>,
-    pub derived_objects: Vec<ArtifactContextDerivedObject>,
-}
-
-pub trait ArtifactContextPackReadStore: Send + Sync {
-    fn load_artifact_context_pack_material(
+    /// Load artifact metadata, active derived objects (including supported
+    /// canonical entities), links, and segment count. When `include_segments`
+    /// is `false`, segment bodies are not fetched.
+    fn load_artifact_detail(
         &self,
         artifact_id: &str,
-    ) -> StorageResult<Option<ArtifactContextPackMaterial>>;
+        include_segments: bool,
+    ) -> StorageResult<Option<ArtifactDetailView>>;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,16 +116,33 @@ pub struct ObjectSearchFilters {
     pub artifact_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Unified derived-object search, lookup, and cross-artifact relation projection.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DerivedObjectSearchResult {
     pub derived_object_id: String,
-    pub artifact_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
     pub derived_object_type: DerivedObjectType,
+    pub origin_kind: OriginKind,
+    pub scope_type: ScopeType,
     pub title: Option<String>,
     pub body_text: Option<String>,
     pub candidate_key: Option<String>,
     pub confidence_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_timestamp: Option<String>,
+    /// Lexical or blended application search score.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
+    /// Raw cosine similarity score from vector search (kept distinct from blended `score`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity_score: Option<f32>,
 }
 
 pub trait DerivedObjectSearchStore: Send + Sync {
@@ -151,9 +159,14 @@ pub trait DerivedObjectSearchStore: Send + Sync {
         limit: usize,
     ) -> StorageResult<Vec<DerivedObjectSearchResult>>;
 
+    /// Traverse 1-hop graph neighbors and shared-key links.
+    /// Deduplicates by `archive_link_id` so multiple predicates to the same
+    /// neighbor are preserved. When `include_inactive` is `true`, invalidated
+    /// edges and links pointing to superseded/rejected predecessors are included.
     fn get_related_objects(
         &self,
         derived_object_id: &str,
+        include_inactive: bool,
         limit: usize,
     ) -> StorageResult<Vec<GraphRelatedEntry>>;
 }
@@ -163,6 +176,28 @@ pub trait DerivedObjectLookupStore: Send + Sync {
         &self,
         derived_object_ids: &[String],
     ) -> StorageResult<Vec<DerivedObjectSearchResult>>;
+
+    /// Load active derived objects belonging to or supported by `artifact_id`
+    /// (via `oa_object_support`), used to enforce authoritative artifact
+    /// membership when hydrating vector hits from Qdrant.
+    fn load_active_objects_by_ids_for_artifact(
+        &self,
+        derived_object_ids: &[String],
+        artifact_id: &str,
+    ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
+        let all = self.load_active_objects_by_ids(derived_object_ids)?;
+        Ok(all
+            .into_iter()
+            .filter(|obj| obj.artifact_id.as_deref() == Some(artifact_id))
+            .collect())
+    }
+
+    /// Load a single derived object (active or inactive) by ID for object-scoped
+    /// reconciliation and curation workflows.
+    fn load_object_by_id(
+        &self,
+        derived_object_id: &str,
+    ) -> StorageResult<Option<DerivedObjectSearchResult>>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,7 +216,8 @@ pub trait VectorSearchStore: Send + Sync {
 
     fn find_related_by_embedding(
         &self,
-        artifact_id: &str,
+        exclude_artifact_id: Option<&str>,
+        exclude_object_id: Option<&str>,
         derived_object_type: DerivedObjectType,
         query_embedding: &[f32],
         limit: usize,
@@ -190,67 +226,55 @@ pub trait VectorSearchStore: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct GraphRelatedEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_link_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<LinkDirection>,
     pub derived_object_id: String,
-    pub artifact_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
     pub derived_object_type: DerivedObjectType,
+    pub object_status: ObjectStatus,
     pub title: Option<String>,
     pub body_text: Option<String>,
     pub relation_kind: String,
-    pub link_type: Option<String>,
+    pub link_type: Option<ArchiveLinkType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<String>,
     pub confidence_score: Option<f64>,
     pub rationale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invalidated_at: Option<String>,
 }
 
-pub trait MvpRetrievalReadStore:
-    ArchiveSearchReadStore + ArtifactDetailReadStore + ArtifactContextPackReadStore
-{
-}
+pub trait MvpRetrievalReadStore: ArchiveSearchReadStore + ArtifactDetailReadStore {}
 
-impl<T> MvpRetrievalReadStore for T where
-    T: ArchiveSearchReadStore + ArtifactDetailReadStore + ArtifactContextPackReadStore
-{
-}
-
-#[derive(Debug, Clone, serde::Serialize, PartialEq)]
-pub struct RelatedDerivedObject {
-    pub derived_object_id: String,
-    pub artifact_id: String,
-    pub derived_object_type: DerivedObjectType,
-    pub title: Option<String>,
-    pub body_text: Option<String>,
-    pub candidate_key: Option<String>,
-    pub confidence_score: Option<f64>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, PartialEq)]
-pub struct RelatedDerivedObjectEmbeddingMatch {
-    pub derived_object_id: String,
-    pub artifact_id: String,
-    pub derived_object_type: DerivedObjectType,
-    pub title: Option<String>,
-    pub body_text: Option<String>,
-    pub candidate_key: Option<String>,
-    pub confidence_score: Option<f64>,
-    pub similarity_score: f32,
-}
+impl<T> MvpRetrievalReadStore for T where T: ArchiveSearchReadStore + ArtifactDetailReadStore {}
 
 pub trait CrossArtifactReadStore: Send + Sync {
-    /// Given a set of candidate_keys from one artifact, find active derived objects
-    /// from OTHER artifacts that share any of those keys.
+    /// Find active derived objects sharing any of `candidate_keys`, optionally
+    /// excluding an artifact (for artifact-level reconciliation) or a single
+    /// object (for object-scoped reconciliation within a live session).
     fn find_related_by_candidate_keys(
         &self,
-        artifact_id: &str,
+        exclude_artifact_id: Option<&str>,
+        exclude_object_id: Option<&str>,
         candidate_keys: &[String],
         limit: usize,
-    ) -> StorageResult<Vec<RelatedDerivedObject>>;
+    ) -> StorageResult<Vec<DerivedObjectSearchResult>>;
 
-    /// Given a freshly embedded candidate, find active derived objects from
-    /// OTHER artifacts of the same type ordered by embedding similarity.
+    /// Find active derived objects of the same type ordered by embedding
+    /// similarity (`DerivedObjectSearchResult::similarity_score`).
     fn find_related_by_embedding(
         &self,
-        artifact_id: &str,
+        exclude_artifact_id: Option<&str>,
+        exclude_object_id: Option<&str>,
         derived_object_type: DerivedObjectType,
         query_embedding: &[f32],
         limit: usize,
-    ) -> StorageResult<Vec<RelatedDerivedObjectEmbeddingMatch>>;
+    ) -> StorageResult<Vec<DerivedObjectSearchResult>>;
 }

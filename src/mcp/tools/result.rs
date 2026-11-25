@@ -197,13 +197,13 @@ fn summarize_tool_result(value: &Value) -> String {
             .get("memories")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        let relationships = context_pack
-            .get("relationships")
+        let entities = context_pack
+            .get("entities")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
         return format!(
-            "context pack: {} summaries, {} classifications, {} memories, {} relationships",
-            summaries, classifications, memories, relationships
+            "context pack: {} summaries, {} classifications, {} memories, {} entities",
+            summaries, classifications, memories, entities
         );
     }
 
@@ -218,7 +218,7 @@ fn summarize_tool_result(value: &Value) -> String {
                     .map(|v| v.len() as u64)
             })
             .unwrap_or(0);
-        let (summaries, classifications, memories) = artifact
+        let (summaries, entities, memories) = artifact
             .get("derived_objects")
             .and_then(Value::as_array)
             .map(|objects| {
@@ -231,37 +231,17 @@ fn summarize_tool_result(value: &Value) -> String {
                             .unwrap_or_default()
                         {
                             "summary" => counts.0 += 1,
-                            "classification" => counts.1 += 1,
+                            "entity" => counts.1 += 1,
                             "memory" => counts.2 += 1,
                             _ => {}
                         }
                         counts
                     })
             })
-            .unwrap_or_else(|| {
-                let enrichments = artifact
-                    .get("enrichment")
-                    .and_then(Value::as_object)
-                    .and_then(|enrichment| enrichment.get("counts"))
-                    .and_then(Value::as_object);
-                (
-                    enrichments
-                        .and_then(|counts| counts.get("summaries"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    enrichments
-                        .and_then(|counts| counts.get("classifications"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    enrichments
-                        .and_then(|counts| counts.get("memories"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                )
-            });
+            .unwrap_or((0, 0, 0));
         return format!(
-            "artifact: {} summaries, {} classifications, {} memories, {} segments",
-            summaries, classifications, memories, segments
+            "artifact: {} summaries, {} entities, {} memories, {} segments",
+            summaries, entities, memories, segments
         );
     }
 

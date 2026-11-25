@@ -344,7 +344,6 @@ fn writes_archive_links_from_derivation_attempts() {
         fixtures::FixtureDerivationAttemptSpec {
             run_id: &format!("run-{}", fixtures::unique_suffix("alink")),
             summary_id: &summary_id,
-            classification_id: &format!("dobj-{}", fixtures::unique_suffix("cls")),
             memory_id: &format!("dobj-{}", fixtures::unique_suffix("mem")),
             pipeline_version: "v1",
             provider_name: "test",
@@ -357,10 +356,13 @@ fn writes_archive_links_from_derivation_attempts() {
         archive_link_id: archive_link_id.clone(),
         source_object_id: summary_id.clone(),
         target_object_id: target_object_id.clone(),
-        link_type: "refers_to".to_string(),
+        link_type: open_archive::storage::ArchiveLinkType::About,
+        predicate: Some("refers_to".to_string()),
         confidence_score: None,
         rationale: Some("Matched existing entity during reconciliation".to_string()),
         contributed_by: Some("artifact_reconciliation".to_string()),
+        valid_from: None,
+        valid_to: None,
     });
 
     harness
@@ -388,7 +390,7 @@ fn writes_archive_links_from_derivation_attempts() {
     assert_eq!(row.get::<_, String>(1), archive_link_id);
     assert_eq!(row.get::<_, String>(2), summary_id);
     assert_eq!(row.get::<_, String>(3), target_object_id);
-    assert_eq!(row.get::<_, String>(4), "refers_to");
+    assert_eq!(row.get::<_, String>(4), "about");
     assert_eq!(
         row.get::<_, Option<String>>(5),
         Some("Matched existing entity during reconciliation".to_string())

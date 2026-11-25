@@ -294,7 +294,7 @@ pub fn load_artifact_for_enrichment(
     };
 
     let artifact_id_value: String = artifact_row.get(0);
-    let import_id: String = artifact_row.get(1);
+    let import_id: Option<String> = artifact_row.get(1);
     let artifact_class_str: String = artifact_row.get(2);
     let artifact_class = ArtifactClass::parse(&artifact_class_str).ok_or_else(|| {
         crate::error::StorageError::InvalidArtifactClass {

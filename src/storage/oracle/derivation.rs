@@ -42,7 +42,7 @@ pub fn insert_derivation_run(conn: &Connection, run: &NewDerivationRun) -> Stora
     )
     .map_err(|source| StorageError::InsertDerivationRun {
         derivation_run_id: run.derivation_run_id.clone(),
-        artifact_id: run.artifact_id.clone(),
+        artifact_id: run.artifact_id.clone().unwrap_or_default(),
         source: Box::new(source),
     })?;
 
@@ -62,8 +62,8 @@ pub fn insert_derived_object(conn: &Connection, object: &NewDerivedObject) -> St
         "INSERT INTO oa_derived_object \
          (derived_object_id, artifact_id, derivation_run_id, derived_object_type, origin_kind, \
           object_status, confidence_score, confidence_label, scope_type, scope_id, title, \
-          body_text, object_json, supersedes_derived_object_id) \
-         VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13, :14)",
+          body_text, object_json) \
+         VALUES (:1, :2, :3, :4, :5, :6, :7, :8, :9, :10, :11, :12, :13)",
         &[
             &object.derived_object_id,
             &object.artifact_id,
@@ -78,12 +78,11 @@ pub fn insert_derived_object(conn: &Connection, object: &NewDerivedObject) -> St
             &title,
             &body_text,
             &object_json,
-            &object.supersedes_derived_object_id,
         ],
     )
     .map_err(|source| StorageError::InsertDerivedObject {
         derived_object_id: object.derived_object_id.clone(),
-        artifact_id: object.artifact_id.clone(),
+        artifact_id: object.artifact_id.clone().unwrap_or_default(),
         source: Box::new(source),
     })?;
 
@@ -106,6 +105,7 @@ pub fn supersede_active_derived_objects(conn: &Connection, artifact_id: &str) ->
 }
 
 pub fn insert_archive_link(conn: &Connection, link: &NewArchiveLink) -> StorageResult<()> {
+    let link_type = link.link_type.as_str();
     conn.execute(
         "MERGE INTO oa_archive_link t
          USING (
@@ -135,7 +135,7 @@ pub fn insert_archive_link(conn: &Connection, link: &NewArchiveLink) -> StorageR
             &link.archive_link_id,
             &link.source_object_id,
             &link.target_object_id,
-            &link.link_type,
+            &link_type,
             &link.confidence_score,
             &link.rationale,
             &link.contributed_by,
@@ -155,11 +155,13 @@ pub fn validate_derivation_attempt(
     conn: &Connection,
     attempt: &WriteDerivationAttempt,
 ) -> StorageResult<()> {
-    let artifact_id = &attempt.run.artifact_id;
-    if !artifact_exists(conn, artifact_id)? {
-        return Err(StorageError::InvalidDerivationWrite {
-            detail: format!("artifact {} does not exist", artifact_id),
-        });
+    let artifact_id = attempt.run.artifact_id.as_deref();
+    if let Some(artifact_id) = artifact_id {
+        if !artifact_exists(conn, artifact_id)? {
+            return Err(StorageError::InvalidDerivationWrite {
+                detail: format!("artifact {} does not exist", artifact_id),
+            });
+        }
     }
 
     let mut derived_object_ids = HashSet::with_capacity(attempt.objects.len());
@@ -180,10 +182,10 @@ pub fn validate_derivation_attempt(
                 ),
             });
         }
-        if object.artifact_id != *artifact_id {
+        if object.scope_type != ScopeType::Global && object.artifact_id.as_deref() != artifact_id {
             return Err(StorageError::InvalidDerivationWrite {
                 detail: format!(
-                    "derived object {} belongs to artifact {} but attempt run artifact is {}",
+                    "derived object {} belongs to artifact {:?} but attempt run artifact is {:?}",
                     object.derived_object_id, object.artifact_id, artifact_id
                 ),
             });
@@ -232,11 +234,29 @@ pub fn validate_derivation_attempt(
 
 fn validate_scope(
     conn: &Connection,
-    artifact_id: &str,
+    artifact_id: Option<&str>,
     object: &NewDerivedObject,
 ) -> StorageResult<()> {
     match object.scope_type {
+        ScopeType::Global => {
+            if object.artifact_id.is_some() {
+                return Err(StorageError::InvalidDerivationWrite {
+                    detail: format!(
+                        "global-scoped object {} must not set artifact_id",
+                        object.derived_object_id
+                    ),
+                });
+            }
+        }
         ScopeType::Artifact => {
+            let Some(artifact_id) = artifact_id else {
+                return Err(StorageError::InvalidDerivationWrite {
+                    detail: format!(
+                        "artifact-scoped object {} requires an artifact_id",
+                        object.derived_object_id
+                    ),
+                });
+            };
             if object.scope_id != artifact_id {
                 return Err(StorageError::InvalidDerivationWrite {
                     detail: format!(
@@ -247,6 +267,14 @@ fn validate_scope(
             }
         }
         ScopeType::Segment => {
+            let Some(artifact_id) = artifact_id else {
+                return Err(StorageError::InvalidDerivationWrite {
+                    detail: format!(
+                        "segment-scoped object {} requires an artifact_id",
+                        object.derived_object_id
+                    ),
+                });
+            };
             let scope_artifact_id = load_segment_artifact_id(conn, &object.scope_id)?;
             if scope_artifact_id.as_deref() != Some(artifact_id) {
                 return Err(StorageError::InvalidDerivationWrite {

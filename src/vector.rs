@@ -204,17 +204,35 @@ impl DerivedObjectEmbeddingStore for QdrantVectorStore {
         let points = embeddings
             .iter()
             .map(|embedding| {
+                let mut payload = serde_json::Map::new();
+                payload.insert(
+                    "derived_object_id".to_string(),
+                    json!(embedding.derived_object_id),
+                );
+                payload.insert(
+                    "scope_type".to_string(),
+                    json!(embedding.scope_type.as_str()),
+                );
+                if let Some(artifact_id) = embedding.artifact_id.as_deref() {
+                    payload.insert("artifact_id".to_string(), json!(artifact_id));
+                }
+                payload.insert(
+                    "derived_object_type".to_string(),
+                    json!(embedding.derived_object_type.as_str()),
+                );
+                payload.insert(
+                    "embedding_provider".to_string(),
+                    json!(embedding.provider_name),
+                );
+                payload.insert("embedding_model".to_string(), json!(embedding.model_name));
+                payload.insert(
+                    "content_text_hash".to_string(),
+                    json!(embedding.content_text_hash),
+                );
                 json!({
                     "id": qdrant_point_id(&embedding.derived_object_id),
                     "vector": embedding.embedding,
-                    "payload": {
-                        "derived_object_id": embedding.derived_object_id,
-                        "artifact_id": embedding.artifact_id,
-                        "derived_object_type": embedding.derived_object_type.as_str(),
-                        "embedding_provider": embedding.provider_name,
-                        "embedding_model": embedding.model_name,
-                        "content_text_hash": embedding.content_text_hash,
-                    }
+                    "payload": payload,
                 })
             })
             .collect::<Vec<_>>();
@@ -244,20 +262,31 @@ impl VectorSearchStore for QdrantVectorStore {
 
     fn find_related_by_embedding(
         &self,
-        artifact_id: &str,
+        exclude_artifact_id: Option<&str>,
+        exclude_object_id: Option<&str>,
         derived_object_type: DerivedObjectType,
         query_embedding: &[f32],
         limit: usize,
     ) -> StorageResult<Vec<VectorSearchHit>> {
-        let filter = json!({
-            "must": [
-                match_filter("derived_object_type", derived_object_type.as_str())
-            ],
-            "must_not": [
-                match_filter("artifact_id", artifact_id)
-            ]
-        });
-        self.search_hits(query_embedding, limit, Some(filter))
+        let mut must_not = Vec::new();
+        if let Some(artifact_id) = exclude_artifact_id {
+            must_not.push(match_filter("artifact_id", artifact_id));
+        }
+        if let Some(object_id) = exclude_object_id {
+            must_not.push(match_filter("derived_object_id", object_id));
+        }
+        let mut filter = serde_json::Map::new();
+        filter.insert(
+            "must".to_string(),
+            json!([match_filter(
+                "derived_object_type",
+                derived_object_type.as_str()
+            )]),
+        );
+        if !must_not.is_empty() {
+            filter.insert("must_not".to_string(), Value::Array(must_not));
+        }
+        self.search_hits(query_embedding, limit, Some(Value::Object(filter)))
     }
 }
 
@@ -267,7 +296,14 @@ fn search_filter(filters: &ObjectSearchFilters) -> Option<Value> {
         must.push(match_filter("derived_object_type", object_type.as_str()));
     }
     if let Some(artifact_id) = filters.artifact_id.as_deref() {
-        must.push(match_filter("artifact_id", artifact_id));
+        // Include global canonical objects (such as entities) so relational
+        // hydration can check `oa_object_support` membership for `artifact_id`.
+        must.push(json!({
+            "should": [
+                match_filter("artifact_id", artifact_id),
+                match_filter("scope_type", "global")
+            ]
+        }));
     }
     if must.is_empty() {
         None

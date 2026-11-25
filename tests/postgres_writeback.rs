@@ -6,8 +6,8 @@ mod fixtures;
 use open_archive::config::PostgresConfig;
 use open_archive::migrations;
 use open_archive::storage::{
-    ImportWriteStore, NewAgentMemory, NewArchiveLink, PostgresImportWriteStore,
-    PostgresWritebackStore, WritebackStore,
+    ArchiveLinkType, ImportWriteStore, NewArchiveLink, PostgresImportWriteStore,
+    PostgresWritebackStore, ResolvedAgentMemory, WritebackOptions, WritebackStore,
 };
 use postgres::NoTls;
 use std::sync::OnceLock;
@@ -93,15 +93,25 @@ fn postgres_writeback_store_persists_agent_memory_with_derivation_run() {
     let store = PostgresWritebackStore::new(harness.0.clone());
     let derived_object_id = format!("dobj-{}", fixtures::unique_suffix("agentmem"));
     store
-        .store_agent_memory(&NewAgentMemory {
-            derived_object_id: derived_object_id.clone(),
-            artifact_id: artifact_id.clone(),
-            title: "Agent memory".to_string(),
-            body_text: "Persisted by MCP writeback".to_string(),
-            memory_type: "fact".to_string(),
-            candidate_key: Some("agent-memory".to_string()),
-            contributed_by: Some("test-agent".to_string()),
-        })
+        .store_agent_memory(
+            &ResolvedAgentMemory {
+                derived_object_id: derived_object_id.clone(),
+                artifact_id: Some(artifact_id.clone()),
+                session_key: "live:test:2026-01-01".to_string(),
+                session_title: "Live test".to_string(),
+                title: "Agent memory".to_string(),
+                body_text: "Persisted by MCP writeback".to_string(),
+                memory_type: "personal_fact".to_string(),
+                caller_candidate_key: Some("agent-memory".to_string()),
+                candidate_key: "agent-memory".to_string(),
+                content_fingerprint: fixtures::sha256_hex("agent-memory-1"),
+                supersedes_object_id: None,
+                valid_from: None,
+                valid_to: None,
+                contributed_by: Some("test-agent".to_string()),
+            },
+            WritebackOptions::default(),
+        )
         .expect("agent memory write should succeed");
 
     let derivation_run_id = format!("agentrun-{derived_object_id}");
@@ -165,26 +175,46 @@ fn postgres_writeback_link_upsert_keeps_one_canonical_row() {
     let target_object_id = format!("dobj-{}", fixtures::unique_suffix("tgtmem"));
 
     store
-        .store_agent_memory(&NewAgentMemory {
-            derived_object_id: source_object_id.clone(),
-            artifact_id: fixture_a.artifact_id.clone(),
-            title: "Source memory".to_string(),
-            body_text: "First memory".to_string(),
-            memory_type: "fact".to_string(),
-            candidate_key: Some("shared-topic-a".to_string()),
-            contributed_by: Some("writer-a".to_string()),
-        })
+        .store_agent_memory(
+            &ResolvedAgentMemory {
+                derived_object_id: source_object_id.clone(),
+                artifact_id: Some(fixture_a.artifact_id.clone()),
+                session_key: "live:test:2026-01-01".to_string(),
+                session_title: "Live test".to_string(),
+                title: "Source memory".to_string(),
+                body_text: "First memory".to_string(),
+                memory_type: "personal_fact".to_string(),
+                caller_candidate_key: Some("shared-topic-a".to_string()),
+                candidate_key: "shared-topic-a".to_string(),
+                content_fingerprint: fixtures::sha256_hex("first-memory"),
+                supersedes_object_id: None,
+                valid_from: None,
+                valid_to: None,
+                contributed_by: Some("writer-a".to_string()),
+            },
+            WritebackOptions::default(),
+        )
         .expect("source memory write should succeed");
     store
-        .store_agent_memory(&NewAgentMemory {
-            derived_object_id: target_object_id.clone(),
-            artifact_id: fixture_b.artifact_id.clone(),
-            title: "Target memory".to_string(),
-            body_text: "Second memory".to_string(),
-            memory_type: "fact".to_string(),
-            candidate_key: Some("shared-topic-b".to_string()),
-            contributed_by: Some("writer-b".to_string()),
-        })
+        .store_agent_memory(
+            &ResolvedAgentMemory {
+                derived_object_id: target_object_id.clone(),
+                artifact_id: Some(fixture_b.artifact_id.clone()),
+                session_key: "live:test:2026-01-01".to_string(),
+                session_title: "Live test".to_string(),
+                title: "Target memory".to_string(),
+                body_text: "Second memory".to_string(),
+                memory_type: "personal_fact".to_string(),
+                caller_candidate_key: Some("shared-topic-b".to_string()),
+                candidate_key: "shared-topic-b".to_string(),
+                content_fingerprint: fixtures::sha256_hex("second-memory"),
+                supersedes_object_id: None,
+                valid_from: None,
+                valid_to: None,
+                contributed_by: Some("writer-b".to_string()),
+            },
+            WritebackOptions::default(),
+        )
         .expect("target memory write should succeed");
 
     let first_link_id = format!("alink-{}", fixtures::unique_suffix("first"));
@@ -193,10 +223,13 @@ fn postgres_writeback_link_upsert_keeps_one_canonical_row() {
             archive_link_id: first_link_id.clone(),
             source_object_id: source_object_id.clone(),
             target_object_id: target_object_id.clone(),
-            link_type: "same_topic".to_string(),
+            link_type: ArchiveLinkType::RelatedTo,
+            predicate: Some("same_topic".to_string()),
             confidence_score: Some(0.35),
             rationale: Some("Initial rationale".to_string()),
             contributed_by: Some("agent-a".to_string()),
+            valid_from: None,
+            valid_to: None,
         })
         .expect("initial link should succeed");
 
@@ -205,10 +238,13 @@ fn postgres_writeback_link_upsert_keeps_one_canonical_row() {
             archive_link_id: format!("alink-{}", fixtures::unique_suffix("second")),
             source_object_id: source_object_id.clone(),
             target_object_id: target_object_id.clone(),
-            link_type: "same_topic".to_string(),
+            link_type: ArchiveLinkType::RelatedTo,
+            predicate: Some("same_topic".to_string()),
             confidence_score: Some(0.92),
             rationale: Some("Updated rationale".to_string()),
             contributed_by: Some("agent-b".to_string()),
+            valid_from: None,
+            valid_to: None,
         })
         .expect("upserted link should succeed");
 
@@ -223,7 +259,7 @@ fn postgres_writeback_link_upsert_keeps_one_canonical_row() {
                FROM oa_archive_link
               WHERE source_object_id = $1
                 AND target_object_id = $2
-                AND link_type = 'same_topic'",
+                AND link_type = 'related_to'",
             &[&source_object_id, &target_object_id],
         )
         .expect("canonical archive link row should exist");

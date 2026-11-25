@@ -19,11 +19,12 @@ pub fn upsert_embeddings(
         let vector_lit = vector_literal(&embedding.embedding);
         let sql = format!(
             "INSERT INTO oa_derived_object_embedding
-             (derived_object_id, artifact_id, derived_object_type, embedding_provider,
+             (derived_object_id, artifact_id, scope_type, derived_object_type, embedding_provider,
               embedding_model, content_text_hash, embedding)
-             VALUES ($1, $2, $3, $4, $5, $6, '{vector_lit}'::vector)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, '{vector_lit}'::vector)
              ON CONFLICT (derived_object_id) DO UPDATE
              SET artifact_id = EXCLUDED.artifact_id,
+                 scope_type = EXCLUDED.scope_type,
                  derived_object_type = EXCLUDED.derived_object_type,
                  embedding_provider = EXCLUDED.embedding_provider,
                  embedding_model = EXCLUDED.embedding_model,
@@ -37,6 +38,7 @@ pub fn upsert_embeddings(
                 &[
                     &embedding.derived_object_id,
                     &embedding.artifact_id,
+                    &embedding.scope_type.as_str(),
                     &embedding.derived_object_type.as_str(),
                     &embedding.provider_name,
                     &embedding.model_name,

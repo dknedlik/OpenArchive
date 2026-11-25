@@ -42,7 +42,8 @@ pub enum SearchMatchKind {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ArchiveSearchHit {
-    pub artifact_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
     pub match_kind: SearchMatchKind,
     pub snippet: String,
     pub score: f32,
@@ -195,7 +196,7 @@ impl ArchiveSearchService {
                         derived_type: result.derived_object_type,
                     },
                     snippet,
-                    score: result.score.unwrap_or_default(),
+                    score: result.similarity_score.or(result.score).unwrap_or_default(),
                     started_at: None,
                     ended_at: None,
                 }
@@ -233,24 +234,39 @@ fn archive_semantic_snippet(result: &DerivedObjectSearchResult) -> String {
         .unwrap_or_else(|| result.derived_object_type.as_str().to_string())
 }
 
+fn archive_hit_group_key(hit: &ArchiveSearchHit) -> (bool, String) {
+    if let Some(artifact_id) = hit.artifact_id.as_ref() {
+        (false, artifact_id.clone())
+    } else {
+        let obj_key = match &hit.match_kind {
+            SearchMatchKind::DerivedObject {
+                derived_object_id, ..
+            } => derived_object_id.clone(),
+            _ => hit.snippet.clone(),
+        };
+        (true, obj_key)
+    }
+}
+
 fn group_archive_hits(hits: Vec<ArchiveSearchHit>) -> Vec<ArchiveSearchHit> {
     use std::collections::HashMap;
 
-    let mut best_by_artifact = HashMap::new();
+    let mut best_by_key = HashMap::new();
     for hit in hits {
-        match best_by_artifact.get_mut(&hit.artifact_id) {
+        let key = archive_hit_group_key(&hit);
+        match best_by_key.get_mut(&key) {
             Some(existing) => {
                 if archive_hit_cmp(&hit, existing).is_lt() {
                     *existing = hit;
                 }
             }
             None => {
-                best_by_artifact.insert(hit.artifact_id.clone(), hit);
+                best_by_key.insert(key, hit);
             }
         }
     }
 
-    let mut grouped = best_by_artifact.into_values().collect::<Vec<_>>();
+    let mut grouped = best_by_key.into_values().collect::<Vec<_>>();
     grouped.sort_by(archive_hit_cmp);
     grouped
 }
@@ -261,9 +277,10 @@ fn append_unique_hits(
     limit: usize,
 ) {
     for hit in extra_hits {
+        let key = archive_hit_group_key(&hit);
         if hits
             .iter()
-            .any(|existing| existing.artifact_id == hit.artifact_id)
+            .any(|existing| archive_hit_group_key(existing) == key)
         {
             continue;
         }
@@ -351,11 +368,12 @@ impl ObjectSearchService {
     pub fn get_related(
         &self,
         derived_object_id: &str,
+        include_inactive: bool,
         limit: usize,
     ) -> Result<Vec<GraphRelatedEntry>> {
         let limit = limit.clamp(1, 50);
         self.store
-            .get_related_objects(derived_object_id, limit)
+            .get_related_objects(derived_object_id, include_inactive, limit)
             .map_err(OpenArchiveError::from)
     }
 }
@@ -397,12 +415,17 @@ fn merge_results(
     }
 
     for mut result in semantic {
-        let semantic_score = result.score.unwrap_or_default().clamp(0.0, 1.0);
+        let semantic_score = result
+            .similarity_score
+            .or(result.score)
+            .unwrap_or_default()
+            .clamp(0.0, 1.0);
         match merged.get_mut(&result.derived_object_id) {
             Some(existing) => {
                 // This entry appeared in both lists — blend the scores.
                 let lexical_score = existing.score.unwrap_or_default();
                 existing.score = Some((lexical_score * 0.4) + (semantic_score * 0.6));
+                existing.similarity_score = Some(semantic_score);
                 if existing.title.is_none() {
                     existing.title = result.title.take();
                 }
@@ -414,6 +437,7 @@ fn merge_results(
                 // Semantic-only: keep full semantic score — penalizing these
                 // would bury the best semantic matches below lexical noise.
                 result.score = Some(semantic_score);
+                result.similarity_score = Some(semantic_score);
                 merged.insert(result.derived_object_id.clone(), result);
             }
         }
@@ -475,13 +499,20 @@ mod tests {
         ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
             Ok(vec![DerivedObjectSearchResult {
                 derived_object_id: "obj-1".to_string(),
-                artifact_id: "artifact-1".to_string(),
+                artifact_id: Some("artifact-1".to_string()),
                 derived_object_type: DerivedObjectType::Memory,
+                origin_kind: crate::storage::OriginKind::Inferred,
+                scope_type: crate::storage::ScopeType::Artifact,
                 title: Some("Lexical".to_string()),
                 body_text: Some("lexical match".to_string()),
                 candidate_key: None,
                 confidence_score: None,
+                created_at: None,
+                valid_from: None,
+                valid_to: None,
+                source_timestamp: None,
                 score: Some(2.0),
+                similarity_score: None,
             }])
         }
 
@@ -493,19 +524,27 @@ mod tests {
         ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
             Ok(vec![DerivedObjectSearchResult {
                 derived_object_id: "obj-1".to_string(),
-                artifact_id: "artifact-1".to_string(),
+                artifact_id: Some("artifact-1".to_string()),
                 derived_object_type: DerivedObjectType::Memory,
+                origin_kind: crate::storage::OriginKind::Inferred,
+                scope_type: crate::storage::ScopeType::Artifact,
                 title: Some("Semantic".to_string()),
                 body_text: Some("semantic match".to_string()),
                 candidate_key: None,
                 confidence_score: None,
+                created_at: None,
+                valid_from: None,
+                valid_to: None,
+                source_timestamp: None,
                 score: Some(0.75),
+                similarity_score: Some(0.75),
             }])
         }
 
         fn get_related_objects(
             &self,
             _derived_object_id: &str,
+            _include_inactive: bool,
             _limit: usize,
         ) -> StorageResult<Vec<GraphRelatedEntry>> {
             Ok(Vec::new())
@@ -539,7 +578,7 @@ mod tests {
     fn search_returns_empty_results_for_blank_query() {
         let service = ArchiveSearchService::new(Arc::new(MockSearchReadStore {
             candidates: vec![ArchiveSearchCandidate {
-                artifact_id: "artifact-1".to_string(),
+                artifact_id: Some("artifact-1".to_string()),
                 match_record_id: "artifact-1".to_string(),
                 match_kind: SearchCandidateKind::ArtifactTitle,
                 snippet: "ignored".to_string(),
@@ -565,7 +604,7 @@ mod tests {
         let service = ArchiveSearchService::new(Arc::new(MockSearchReadStore {
             candidates: vec![
                 ArchiveSearchCandidate {
-                    artifact_id: "artifact-2".to_string(),
+                    artifact_id: Some("artifact-2".to_string()),
                     match_record_id: "segment-1".to_string(),
                     match_kind: SearchCandidateKind::SegmentExcerpt,
                     snippet: "segment hit".to_string(),
@@ -574,7 +613,7 @@ mod tests {
                     ended_at: None,
                 },
                 ArchiveSearchCandidate {
-                    artifact_id: "artifact-1".to_string(),
+                    artifact_id: Some("artifact-1".to_string()),
                     match_record_id: "derived-1".to_string(),
                     match_kind: SearchCandidateKind::DerivedObject {
                         derived_type: DerivedObjectType::Memory,
@@ -585,7 +624,7 @@ mod tests {
                     ended_at: None,
                 },
                 ArchiveSearchCandidate {
-                    artifact_id: "artifact-3".to_string(),
+                    artifact_id: Some("artifact-3".to_string()),
                     match_record_id: "artifact-3".to_string(),
                     match_kind: SearchCandidateKind::ArtifactTitle,
                     snippet: "title hit".to_string(),
@@ -630,7 +669,7 @@ mod tests {
         let service = ArchiveSearchService::new(Arc::new(MockSearchReadStore {
             candidates: vec![
                 ArchiveSearchCandidate {
-                    artifact_id: "artifact-1".to_string(),
+                    artifact_id: Some("artifact-1".to_string()),
                     match_record_id: "artifact-1".to_string(),
                     match_kind: SearchCandidateKind::ArtifactTitle,
                     snippet: "title hit".to_string(),
@@ -639,7 +678,7 @@ mod tests {
                     ended_at: None,
                 },
                 ArchiveSearchCandidate {
-                    artifact_id: "artifact-2".to_string(),
+                    artifact_id: Some("artifact-2".to_string()),
                     match_record_id: "derived-1".to_string(),
                     match_kind: SearchCandidateKind::DerivedObject {
                         derived_type: DerivedObjectType::Summary,
@@ -661,7 +700,7 @@ mod tests {
             .expect("search should succeed");
 
         assert_eq!(response.hits.len(), 1);
-        assert_eq!(response.hits[0].artifact_id, "artifact-1");
+        assert_eq!(response.hits[0].artifact_id.as_deref(), Some("artifact-1"));
     }
 
     #[test]
@@ -669,7 +708,7 @@ mod tests {
         let service = ArchiveSearchService::new(Arc::new(MockSearchReadStore {
             candidates: vec![
                 ArchiveSearchCandidate {
-                    artifact_id: "artifact-1".to_string(),
+                    artifact_id: Some("artifact-1".to_string()),
                     match_record_id: "segment-1".to_string(),
                     match_kind: SearchCandidateKind::SegmentExcerpt,
                     snippet: "segment hit".to_string(),
@@ -678,7 +717,7 @@ mod tests {
                     ended_at: None,
                 },
                 ArchiveSearchCandidate {
-                    artifact_id: "artifact-1".to_string(),
+                    artifact_id: Some("artifact-1".to_string()),
                     match_record_id: "derived-1".to_string(),
                     match_kind: SearchCandidateKind::DerivedObject {
                         derived_type: DerivedObjectType::Summary,
@@ -689,7 +728,7 @@ mod tests {
                     ended_at: None,
                 },
                 ArchiveSearchCandidate {
-                    artifact_id: "artifact-2".to_string(),
+                    artifact_id: Some("artifact-2".to_string()),
                     match_record_id: "artifact-2".to_string(),
                     match_kind: SearchCandidateKind::ArtifactTitle,
                     snippet: "title hit".to_string(),
@@ -709,7 +748,7 @@ mod tests {
             .expect("search should succeed");
 
         assert_eq!(response.hits.len(), 2);
-        assert_eq!(response.hits[0].artifact_id, "artifact-1");
+        assert_eq!(response.hits[0].artifact_id.as_deref(), Some("artifact-1"));
         assert!(matches!(
             response.hits[0].match_kind,
             SearchMatchKind::DerivedObject {
@@ -723,7 +762,7 @@ mod tests {
     fn search_maps_imported_external_link_hits() {
         let service = ArchiveSearchService::new(Arc::new(MockSearchReadStore {
             candidates: vec![ArchiveSearchCandidate {
-                artifact_id: "artifact-1".to_string(),
+                artifact_id: Some("artifact-1".to_string()),
                 match_record_id: "link-1".to_string(),
                 match_kind: SearchCandidateKind::ImportedExternalLink,
                 snippet: "obsidian://show-plugin?id=obsidian-importer".to_string(),
@@ -767,7 +806,7 @@ mod tests {
             .expect("semantic fallback search should succeed");
 
         assert_eq!(response.hits.len(), 1);
-        assert_eq!(response.hits[0].artifact_id, "artifact-1");
+        assert_eq!(response.hits[0].artifact_id.as_deref(), Some("artifact-1"));
         assert!(matches!(
             response.hits[0].match_kind,
             SearchMatchKind::DerivedObject {

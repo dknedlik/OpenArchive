@@ -378,7 +378,7 @@ Formatting rules by section:
 - Summary: one short paragraph.
 - Classifications: one classification label per bullet. Do not combine multiple labels in one bullet.
 - Memories: one memory per bullet in this exact format:
-  - title: ... | body: ... | memory_type_hint: personal_fact|preference|project_fact|ongoing_state|reference
+  - title: ... | body: ... | memory_type_hint: personal_fact|preference|project_fact|ongoing_state|reference|decision
   Before emitting a memory, ask whether it stands alone or is just a supporting detail of another memory. Prefer the smallest set of memories that preserves the artifact's important durable information.
 - Entities: include only named, durable, independently retrievable things such as people, organizations, named software systems, named technologies, named projects, or named medical conditions. One entity per bullet in this exact format:
   - name: ... | type: ... | note: ...
@@ -499,7 +499,8 @@ fn stage2_schema() -> serde_json::Value {
                                 "preference",
                                 "project_fact",
                                 "ongoing_state",
-                                "reference"
+                                "reference",
+                                "decision"
                             ]
                         },
                         "memory_scope": {
@@ -574,6 +575,7 @@ struct RedesignMemory {
     body_text: String,
     memory_type: String,
     memory_scope: String,
+    #[allow(dead_code)]
     memory_scope_value: String,
 }
 
@@ -654,7 +656,7 @@ fn parse_extraction_pipeline_output(
                     body_text,
                     memory_type: memory.memory_type.trim().to_string(),
                     memory_scope: ScopeType::Artifact,
-                    memory_scope_value: memory.memory_scope_value.trim().to_string(),
+                    memory_scope_value: input.artifact_id.clone(),
                 }
             })
             .collect(),
@@ -665,13 +667,16 @@ fn parse_extraction_pipeline_output(
             .entities
             .into_iter()
             .filter(|entity| !entity.display_name.trim().is_empty())
-            .map(|entity| EntityOutput {
-                entity_key: entity_key_from_display_name(
-                    entity.display_name.trim(),
-                    entity.entity_type.trim(),
-                ),
-                display_name: entity.display_name.trim().to_string(),
-                entity_type: canonicalize_entity_type(&entity.entity_type),
+            .map(|entity| {
+                let canonical_type = canonicalize_entity_type(&entity.entity_type);
+                EntityOutput {
+                    entity_key: entity_key_from_display_name(
+                        entity.display_name.trim(),
+                        &canonical_type,
+                    ),
+                    display_name: entity.display_name.trim().to_string(),
+                    entity_type: canonical_type,
+                }
             })
             .collect(),
     );
@@ -680,7 +685,7 @@ fn parse_extraction_pipeline_output(
         .iter()
         .map(|entity| {
             (
-                normalize_candidate_key_text(&entity.display_name),
+                crate::storage::normalize_entity_lookup_key(&entity.display_name),
                 entity.entity_key.clone(),
             )
         })
@@ -693,10 +698,14 @@ fn parse_extraction_pipeline_output(
             .filter(|relationship| !relationship.relationship_type.trim().is_empty())
             .filter_map(|relationship| {
                 let subject_key = entity_name_lookup
-                    .get(&normalize_candidate_key_text(&relationship.subject_name))
+                    .get(&crate::storage::normalize_entity_lookup_key(
+                        &relationship.subject_name,
+                    ))
                     .cloned();
                 let object_key = entity_name_lookup
-                    .get(&normalize_candidate_key_text(&relationship.object_name))
+                    .get(&crate::storage::normalize_entity_lookup_key(
+                        &relationship.object_name,
+                    ))
                     .cloned();
                 match (subject_key, object_key) {
                     (Some(subject_key), Some(object_key)) => Some(RelationshipOutput {
@@ -730,9 +739,7 @@ fn parse_extraction_pipeline_output(
 }
 
 fn entity_key_from_display_name(display_name: &str, entity_type: &str) -> String {
-    let normalized_name = normalize_candidate_key_text(display_name);
-    let normalized_type = normalize_candidate_key_text(entity_type);
-    format!("entity:{normalized_name}:{normalized_type}")
+    crate::storage::canonical_entity_key(display_name, entity_type)
 }
 
 fn dedupe_memories(memories: Vec<MemoryOutput>) -> Vec<MemoryOutput> {

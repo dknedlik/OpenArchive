@@ -52,17 +52,18 @@ pub(super) fn process_extract_job_batch(
             );
             continue;
         };
-        let loaded = match read_store.load_artifact_for_enrichment(&claimed_job.artifact_id) {
+        let artifact_id = claimed_job
+            .artifact_id
+            .as_deref()
+            .unwrap_or(&payload.artifact_id);
+        let loaded = match read_store.load_artifact_for_enrichment(artifact_id) {
             Ok(Some(loaded)) => loaded,
             Ok(None) => {
                 fail_job_message(
                     job_store,
                     worker_id,
                     &claimed_job.job_id,
-                    format!(
-                        "Artifact {} not found for extraction",
-                        claimed_job.artifact_id
-                    ),
+                    format!("Artifact {artifact_id} not found for extraction"),
                 );
                 continue;
             }
@@ -124,7 +125,7 @@ pub(super) fn process_extract_job_batch(
                     }
                     let reconcile_job = NewEnrichmentJob {
                         job_id: new_id("job"),
-                        artifact_id: claimed_job.artifact_id.clone(),
+                        artifact_id: Some(input.artifact_id.clone()),
                         job_type: crate::storage::JobType::ArtifactReconcile,
                         enrichment_tier: claimed_job.enrichment_tier,
                         spawned_by_job_id: Some(claimed_job.job_id.clone()),
@@ -133,7 +134,7 @@ pub(super) fn process_extract_job_batch(
                         priority_no: 100,
                         required_capabilities: vec!["text".to_string()],
                         payload_json: crate::storage::ArtifactReconcilePayload::new_v1(
-                            &claimed_job.artifact_id,
+                            &input.artifact_id,
                             &payload.import_id,
                             input.source_type,
                             &extraction_result.extraction_result_id,
@@ -187,8 +188,12 @@ pub(super) fn process_extract_job(
         )
     })?;
 
+    let artifact_id = claimed_job
+        .artifact_id
+        .as_deref()
+        .unwrap_or(&payload.artifact_id);
     let loaded = read_store
-        .load_artifact_for_enrichment(&claimed_job.artifact_id)
+        .load_artifact_for_enrichment(artifact_id)
         .map_err(|err| {
             fail_job(
                 job_store,
@@ -203,10 +208,7 @@ pub(super) fn process_extract_job(
                 job_store,
                 worker_id,
                 &claimed_job.job_id,
-                format!(
-                    "Artifact {} not found for extraction",
-                    claimed_job.artifact_id
-                ),
+                format!("Artifact {artifact_id} not found for extraction"),
             )
         })?;
 
@@ -284,7 +286,7 @@ pub(super) fn process_extract_job(
 
     let reconcile_job = NewEnrichmentJob {
         job_id: new_id("job"),
-        artifact_id: claimed_job.artifact_id.clone(),
+        artifact_id: Some(loaded.artifact.artifact_id.clone()),
         job_type: crate::storage::JobType::ArtifactReconcile,
         enrichment_tier: claimed_job.enrichment_tier,
         spawned_by_job_id: Some(claimed_job.job_id.clone()),
@@ -293,7 +295,7 @@ pub(super) fn process_extract_job(
         priority_no: 100,
         required_capabilities: vec!["text".to_string()],
         payload_json: crate::storage::ArtifactReconcilePayload::new_v1(
-            &claimed_job.artifact_id,
+            &loaded.artifact.artifact_id,
             &payload.import_id,
             source_type,
             &extraction_result.extraction_result_id,

@@ -501,8 +501,8 @@ pub(super) fn sync_reconcile_links_for_archive_links(
                 params![archive_link.source_object_id, archive_link.target_object_id],
                 |row| {
                     Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
                     ))
@@ -513,7 +513,9 @@ pub(super) fn sync_reconcile_links_for_archive_links(
                 detail: format!("failed to map archive-link artifact edge: {source}"),
             })?;
 
-        let Some((source_artifact_id, target_artifact_id, derived_object_type, label)) = row else {
+        let Some((Some(source_artifact_id), Some(target_artifact_id), derived_object_type, label)) =
+            row
+        else {
             continue;
         };
         if source_artifact_id == target_artifact_id {
@@ -521,7 +523,9 @@ pub(super) fn sync_reconcile_links_for_archive_links(
         }
         let link_value = format!(
             "{}:{}:{}",
-            archive_link.link_type, derived_object_type, label
+            archive_link.link_type.as_str(),
+            derived_object_type,
+            label
         );
         insert_artifact_link(
             tx,

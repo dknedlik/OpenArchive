@@ -4,7 +4,8 @@ use crate::processor::ArtifactProcessorFactory;
 use crate::shutdown::ShutdownToken;
 use crate::storage::{
     ArtifactReadStore, CrossArtifactReadStore, DerivedMetadataWriteStore,
-    DerivedObjectEmbeddingStore, EnrichmentJobLifecycleStore, EnrichmentStateStore,
+    DerivedObjectEmbeddingStore, DerivedObjectLookupStore, EnrichmentJobLifecycleStore,
+    EnrichmentStateStore, WritebackStore,
 };
 use std::sync::Arc;
 
@@ -15,6 +16,8 @@ pub(super) struct WorkerContext<'a> {
     pub(super) state_store: &'a dyn EnrichmentStateStore,
     pub(super) derived_store: &'a dyn DerivedMetadataWriteStore,
     pub(super) cross_artifact_store: Option<&'a (dyn CrossArtifactReadStore + Send + Sync)>,
+    pub(super) lookup_store: Option<&'a dyn DerivedObjectLookupStore>,
+    pub(super) writeback_store: Option<&'a dyn WritebackStore>,
     pub(super) embedding_store: Option<&'a dyn DerivedObjectEmbeddingStore>,
     pub(super) embedding_provider: Option<&'a dyn EmbeddingProvider>,
     pub(super) processor_factory: &'a dyn ArtifactProcessorFactory,
@@ -32,6 +35,8 @@ pub(super) struct WorkerResources {
     pub(super) state_store: Arc<dyn EnrichmentStateStore>,
     pub(super) derived_store: Arc<dyn DerivedMetadataWriteStore>,
     pub(super) cross_artifact_store: Option<Arc<dyn CrossArtifactReadStore + Send + Sync>>,
+    pub(super) lookup_store: Option<Arc<dyn DerivedObjectLookupStore>>,
+    pub(super) writeback_store: Option<Arc<dyn WritebackStore>>,
     pub(super) embedding_store: Option<Arc<dyn DerivedObjectEmbeddingStore>>,
     pub(super) embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     pub(super) processor_factory: Arc<dyn ArtifactProcessorFactory>,
@@ -45,6 +50,8 @@ impl WorkerResources {
             state_store: self.state_store.as_ref(),
             derived_store: self.derived_store.as_ref(),
             cross_artifact_store: self.cross_artifact_store.as_deref(),
+            lookup_store: self.lookup_store.as_deref(),
+            writeback_store: self.writeback_store.as_deref(),
             embedding_store: self.embedding_store.as_deref(),
             embedding_provider: self.embedding_provider.as_deref(),
             processor_factory: self.processor_factory.as_ref(),
@@ -64,6 +71,8 @@ pub struct EnrichmentPipelineResources {
     pub state_store: Arc<dyn EnrichmentStateStore>,
     pub derived_store: Arc<dyn DerivedMetadataWriteStore>,
     pub cross_artifact_store: Option<Arc<dyn CrossArtifactReadStore + Send + Sync>>,
+    pub lookup_store: Option<Arc<dyn DerivedObjectLookupStore>>,
+    pub writeback_store: Option<Arc<dyn WritebackStore>>,
     pub embedding_store: Option<Arc<dyn DerivedObjectEmbeddingStore>>,
     pub embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
 }

@@ -13,16 +13,6 @@ pub(crate) fn build_reconciliation_prompt(
     }
 
     #[derive(Serialize)]
-    struct CandidateRelationship<'a> {
-        target_key: String,
-        relationship_type: &'a str,
-        subject_key: &'a str,
-        object_key: &'a str,
-        title: Option<&'a str>,
-        body_text: &'a str,
-    }
-
-    #[derive(Serialize)]
     struct CandidateEntity<'a> {
         target_key: &'a str,
         display_name: &'a str,
@@ -36,21 +26,6 @@ pub(crate) fn build_reconciliation_prompt(
             target_key: memory.candidate_key.clone(),
             title: memory.title.as_deref(),
             body_text: memory.body_text.as_str(),
-        })
-        .collect();
-    let relationships: Vec<_> = input
-        .relationships
-        .iter()
-        .map(|relationship| CandidateRelationship {
-            target_key: format!(
-                "{}:{}:{}",
-                relationship.relationship_type, relationship.subject_key, relationship.object_key
-            ),
-            relationship_type: relationship.relationship_type.as_str(),
-            subject_key: relationship.subject_key.as_str(),
-            object_key: relationship.object_key.as_str(),
-            title: relationship.title.as_deref(),
-            body_text: relationship.body_text.as_str(),
         })
         .collect();
     let entities: Vec<_> = input
@@ -67,8 +42,6 @@ pub(crate) fn build_reconciliation_prompt(
         .map_err(|source| ProcessorError::SerializePrompt { source })?;
     let entities_json = serde_json::to_string_pretty(&entities)
         .map_err(|source| ProcessorError::SerializePrompt { source })?;
-    let relationships_json = serde_json::to_string_pretty(&relationships)
-        .map_err(|source| ProcessorError::SerializePrompt { source })?;
 
     Ok(format!(
         "Compare ambiguous extracted candidates against a short list of possible existing-object matches.\n\
@@ -82,17 +55,14 @@ pub(crate) fn build_reconciliation_prompt(
          candidate_entities:\n\
          {entities_json}\n\
          \n\
-         candidate_relationships:\n\
-         {relationships_json}\n\
-         \n\
          candidate_match_options:\n\
          {retrieval_results_json}\n\
          \n\
-         Output exactly one decision for each listed candidate memory, entity, or relationship.\n\
+         Output exactly one decision for each listed candidate memory or entity.\n\
          Treat each candidate as a narrow comparison task: compare it only to the provided candidate_match_options for that target_key.\n\
          Prefer create_new unless one provided object is clearly the same underlying thing.\n\
          target_key must match a listed candidate target_key exactly.\n\
-         target_kind must be memory, entity, or relationship.\n\
+         target_kind must be memory or entity.\n\
          If you choose any existing-object action, matched_object_id must be copied exactly from the candidate_match_options for that target_key.\n\
          Never invent or infer a matched_object_id that is not present in the provided candidate_match_options.\n\
          If the listed matches are uncertain, partial, or merely topically related, choose create_new.\n",
@@ -101,7 +71,6 @@ pub(crate) fn build_reconciliation_prompt(
         summary = input.summary.body_text,
         memories_json = memories_json,
         entities_json = entities_json,
-        relationships_json = relationships_json,
         retrieval_results_json = input.retrieval_results_json,
     ))
 }

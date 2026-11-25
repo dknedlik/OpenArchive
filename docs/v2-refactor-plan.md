@@ -133,12 +133,12 @@ independent read-only architecture review) and govern all phases below.
 ## Phased Plan & "Done When" Gates
 
 ### Phase 1 — Core Data Model, Live Writeback & Unified Read Models (SQLite + Postgres)
-- [ ] **1A. Domain & storage types**: 3-node `DerivedObjectType`, `ScopeType::Global`, `ArchiveLinkType` + `ArchiveLinkFamily` + `LinkDirection` + predicate normalization with endpoint reversal, shared `memory_type` / `entity_type` normalizers, `SourceType::McpLive`, `JobType::ObjectReconcile`, drop `supersedes_derived_object_id`, unified read-model DTOs.
-- [ ] **1B. Baseline schemas (SQLite + Postgres)**: update `sql/sqlite/migrations/V001__current_schema.sql` and Postgres schema/migrations for nullable `import_id` / `artifact_id`, `oa_object_support`, `predicate` + `valid_from` + `valid_to` + `invalidated_at` + partial active unique index on `oa_archive_link`, `valid_from` + `valid_to` on `oa_derived_object`, drop `supersedes_derived_object_id` and `oa_context_pack_cache`.
-- [ ] **1C. Storage adapters (SQLite + Postgres + compile-clean Oracle)**: implement unified `ArtifactDetailReadStore`, null-safe search/lookup/cross-artifact stores, directed multi-edge `get_related_objects` (+ history flag), atomic `WritebackStore` (live session resolution, gating, support writes, atomic job enqueueing), pipeline-owned-only supersession in `write_derivation_attempt`, Qdrant global-scope payload handling.
-- [ ] **1D. Enrichment worker & extraction/reconcile updates**: canonical `Entity` resolution + `oa_object_support`, relationship-to-`ArchiveLink` emission with predicate & endpoint normalization, classifications stored on `SummaryObjectJson`, `ObjectReconcile` job execution + worker dispatch, fix raw-type entity key bug.
-- [ ] **1E. MCP surface updates**: optional `artifact_id` + `session_key` + `supersedes_object_id` on `store_memory` / `store_entity`, constrained `memory_type` / `entity_type` / `ArchiveLinkType` schemas, directed edge output on `get_related`, structured writeback outcome (`added | updated | superseded | noop`).
-- [ ] **1F. Shared contract tests & Phase 1 closeout**:
+- [x] **1A. Domain & storage types**: 3-node `DerivedObjectType`, `ScopeType::Global`, `ArchiveLinkType` + `ArchiveLinkFamily` + `LinkDirection` + predicate normalization with endpoint reversal, shared `memory_type` / `entity_type` normalizers, `SourceType::McpLive`, `JobType::ObjectReconcile`, drop `supersedes_derived_object_id`, unified read-model DTOs.
+- [x] **1B. Baseline schemas (SQLite + Postgres)**: update `sql/sqlite/migrations/V001__current_schema.sql` and Postgres schema/migrations for nullable `import_id` / `artifact_id`, `oa_object_support`, `predicate` + `valid_from` + `valid_to` + `invalidated_at` + partial active unique index on `oa_archive_link`, `valid_from` + `valid_to` on `oa_derived_object`, drop `supersedes_derived_object_id` and `oa_context_pack_cache`.
+- [x] **1C. Storage adapters (SQLite + Postgres + compile-clean Oracle)**: implement unified `ArtifactDetailReadStore`, null-safe search/lookup/cross-artifact stores, directed multi-edge `get_related_objects` (+ history flag), atomic `WritebackStore` (live session resolution, gating, support writes, atomic job enqueueing), pipeline-owned-only supersession in `write_derivation_attempt`, Qdrant global-scope payload handling.
+- [x] **1D. Enrichment worker & extraction/reconcile updates**: canonical `Entity` resolution + `oa_object_support`, relationship-to-`ArchiveLink` emission with predicate & endpoint normalization, classifications stored on `SummaryObjectJson`, `ObjectReconcile` job execution + worker dispatch, fix raw-type entity key bug.
+- [x] **1E. MCP surface updates**: optional `artifact_id` + `session_key` + `supersedes_object_id` on `store_memory`, optional supporting `artifact_id` on canonical `store_entity`, constrained `memory_type` / `entity_type` / `ArchiveLinkType` schemas, directed edge output on `get_related`, structured writeback outcome (`added | updated | superseded | noop`).
+- [x] **1F. Shared contract tests & Phase 1 closeout**:
   - Contract tests covering: stable canonical entity identity across updates, atomic writeback gating (`ADD / UPDATE / SUPERSEDE / NOOP`) + enqueued embed/reconcile jobs, live memories surviving artifact re-enrichment, multi-artifact support withdrawal, multi-edge + directed + history graph traversal, edge invalidation + re-establishment, global objects in lexical/vector/archive search.
   - `make verify` passes (fmt, clippy `--all-targets -D warnings`, unit + integration tests).
   - Update `docs/domain-model.md` to match shipped Phase 1 model.
@@ -165,13 +165,13 @@ independent read-only architecture review) and govern all phases below.
 | Capability / Store Trait | SQLite (Local) | Postgres | Oracle ADB 26ai |
 |---|---|---|---|
 | `ImportWriteStore` / `ArtifactReadStore` | V1 Done | V1 Done | V1 Done |
-| `EnrichmentJobLifecycleStore` (+ `ObjectReconcile`) | Phase 1 | Phase 1 | Phase 2 |
-| `DerivedMetadataWriteStore` (3-node + `oa_object_support`) | Phase 1 | Phase 1 | Phase 2 |
-| `ArchiveSearchReadStore` / `ArtifactDetailReadStore` (unified) | Phase 1 | Phase 1 | Phase 2 |
-| `DerivedObjectSearchStore` / `CrossArtifactReadStore` | Phase 1 | Phase 1 | Phase 2 |
-| `WritebackStore` (atomic live writeback + gating) | Phase 1 | Phase 1 | Phase 2 |
+| `EnrichmentJobLifecycleStore` (+ `ObjectReconcile`) | V2 Done | V2 Done | Phase 2 |
+| `DerivedMetadataWriteStore` (3-node + `oa_object_support`) | V2 Done | V2 Done | Phase 2 |
+| `ArchiveSearchReadStore` / `ArtifactDetailReadStore` (unified) | V2 Done | V2 Done | Phase 2 |
+| `DerivedObjectSearchStore` / `CrossArtifactReadStore` | V2 Done | V2 Done | Phase 2 |
+| `WritebackStore` (atomic live writeback + gating) | V2 Done | V2 Done | Phase 2 |
 | `ReviewStore` | V1 Done | V1 Done | Phase 2 |
-| Vector Embeddings (`DerivedObjectEmbeddingStore`) | Qdrant (Phase 1 global-safe) | pgvector (Phase 1) | Native `VECTOR` (Phase 2) |
+| Vector Embeddings (`DerivedObjectEmbeddingStore`) | Qdrant (V2 Done) | pgvector (V2 Done) | Native `VECTOR` (Phase 2) |
 
 ---
 

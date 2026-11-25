@@ -225,7 +225,11 @@ fn resolve_artifact_ids(read_store: &dyn ArtifactReadStore, args: &Args) -> Resu
 fn build_processor_input(loaded: &LoadedArtifactForEnrichment) -> ArtifactProcessorInput {
     ArtifactProcessorInput {
         artifact_id: loaded.artifact.artifact_id.clone(),
-        import_id: loaded.artifact.import_id.clone(),
+        import_id: loaded
+            .artifact
+            .import_id
+            .clone()
+            .unwrap_or_else(|| "mcp_live".to_string()),
         artifact_class: loaded.artifact.artifact_class,
         source_type: loaded.artifact.source_type,
         title: loaded.artifact.title.clone(),
@@ -273,7 +277,8 @@ fn print_artifact_summary(
             let top_similarity = trace
                 .embedding_matches
                 .first()
-                .map(|matched| format!("{:.3}", matched.similarity_score))
+                .and_then(|matched| matched.similarity_score)
+                .map(|score| format!("{score:.3}"))
                 .unwrap_or_else(|| "-".to_string());
             let matched_object_id = trace
                 .deterministic_output

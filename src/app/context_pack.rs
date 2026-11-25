@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use crate::error::{OpenArchiveError, Result};
 use crate::storage::{
-    ArtifactContextPackReadStore, ArtifactLinkRecord, CrossArtifactReadStore, DerivedObjectType,
-    EnrichmentStatus, ImportedNoteLinkRecord, ImportedNoteMetadata, ScopeType, SourceType,
+    ArtifactDetailReadStore, ArtifactLinkRecord, ClassificationTag, CrossArtifactReadStore,
+    DerivedObjectType, EnrichmentStatus, ImportedNoteLinkRecord, ImportedNoteMetadata, ScopeType,
+    SourceType,
 };
 
 // ---------------------------------------------------------------------------
@@ -54,7 +55,8 @@ pub struct PackProvenance {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct RelatedObjectEntry {
     pub derived_object_id: String,
-    pub artifact_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
     pub derived_object_type: DerivedObjectType,
     pub title: Option<String>,
     pub body_text: Option<String>,
@@ -72,9 +74,8 @@ pub struct ContextPackResponse {
     pub artifact_links: Vec<ArtifactLinkRecord>,
     pub readiness: ContextPackReadiness,
     pub summaries: Vec<ContextDerivedEntry>,
-    pub classifications: Vec<ContextDerivedEntry>,
+    pub classifications: Vec<ClassificationTag>,
     pub memories: Vec<ContextDerivedEntry>,
-    pub relationships: Vec<ContextDerivedEntry>,
     pub entities: Vec<ContextDerivedEntry>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub related_objects: Vec<RelatedObjectEntry>,
@@ -87,12 +88,12 @@ pub struct ContextPackResponse {
 // ---------------------------------------------------------------------------
 
 pub struct ContextPackService {
-    read_store: Arc<dyn ArtifactContextPackReadStore + Send + Sync>,
+    read_store: Arc<dyn ArtifactDetailReadStore + Send + Sync>,
     cross_artifact_store: Option<Arc<dyn CrossArtifactReadStore + Send + Sync>>,
 }
 
 impl ContextPackService {
-    pub fn new(read_store: Arc<dyn ArtifactContextPackReadStore + Send + Sync>) -> Self {
+    pub fn new(read_store: Arc<dyn ArtifactDetailReadStore + Send + Sync>) -> Self {
         Self {
             read_store,
             cross_artifact_store: None,
@@ -100,7 +101,7 @@ impl ContextPackService {
     }
 
     pub fn with_cross_artifact_store(
-        read_store: Arc<dyn ArtifactContextPackReadStore + Send + Sync>,
+        read_store: Arc<dyn ArtifactDetailReadStore + Send + Sync>,
         cross_artifact_store: Arc<dyn CrossArtifactReadStore + Send + Sync>,
     ) -> Self {
         Self {
@@ -112,7 +113,7 @@ impl ContextPackService {
     pub fn assemble(&self, request: ContextPackRequest) -> Result<Option<ContextPackResponse>> {
         let material = self
             .read_store
-            .load_artifact_context_pack_material(&request.artifact_id)
+            .load_artifact_detail(&request.artifact_id, false)
             .map_err(OpenArchiveError::from)?;
 
         let material = match material {
@@ -124,7 +125,6 @@ impl ContextPackService {
         let mut summaries = Vec::new();
         let mut classifications = Vec::new();
         let mut memories = Vec::new();
-        let mut relationships = Vec::new();
         let mut entities = Vec::new();
 
         for obj in &material.derived_objects {
@@ -138,10 +138,11 @@ impl ContextPackService {
             };
 
             match obj.derived_object_type {
-                DerivedObjectType::Summary => summaries.push(entry),
-                DerivedObjectType::Classification => classifications.push(entry),
+                DerivedObjectType::Summary => {
+                    classifications.extend(obj.classifications.iter().cloned());
+                    summaries.push(entry);
+                }
                 DerivedObjectType::Memory => memories.push(entry),
-                DerivedObjectType::Relationship => relationships.push(entry),
                 DerivedObjectType::Entity => entities.push(entry),
             }
         }
@@ -153,7 +154,6 @@ impl ContextPackService {
         let has_any_objects = has_summary
             || !classifications.is_empty()
             || !memories.is_empty()
-            || !relationships.is_empty()
             || !entities.is_empty();
 
         let readiness = compute_readiness(
@@ -163,7 +163,7 @@ impl ContextPackService {
         );
 
         // Provenance.
-        let total_segments = material.segments.len();
+        let total_segments = material.segment_count;
         let enrichment_incomplete = matches!(
             material.artifact.enrichment_status,
             EnrichmentStatus::Pending | EnrichmentStatus::Running
@@ -177,6 +177,11 @@ impl ContextPackService {
         // Cross-artifact related objects lookup.
         let mut related_objects = Vec::new();
         if let Some(cross_store) = &self.cross_artifact_store {
+            let pack_object_ids: HashSet<&str> = material
+                .derived_objects
+                .iter()
+                .map(|obj| obj.derived_object_id.as_str())
+                .collect();
             let candidate_keys: Vec<String> = material
                 .derived_objects
                 .iter()
@@ -188,13 +193,19 @@ impl ContextPackService {
 
             if !candidate_keys.is_empty() {
                 match cross_store.find_related_by_candidate_keys(
-                    &request.artifact_id,
+                    Some(&request.artifact_id),
+                    None,
                     &candidate_keys,
                     30,
                 ) {
                     Ok(related) => {
                         related_objects = related
                             .into_iter()
+                            .filter(|r| {
+                                // Exclude self-echoed global objects with no other supporting artifact.
+                                !(r.artifact_id.is_none()
+                                    && pack_object_ids.contains(r.derived_object_id.as_str()))
+                            })
                             .map(|r| RelatedObjectEntry {
                                 derived_object_id: r.derived_object_id,
                                 artifact_id: r.artifact_id,
@@ -222,7 +233,6 @@ impl ContextPackService {
             summaries,
             classifications,
             memories,
-            relationships,
             entities,
             related_objects,
             segment_count: total_segments,
@@ -359,19 +369,20 @@ mod tests {
     use super::*;
     use crate::error::StorageResult;
     use crate::storage::{
-        ArtifactContextDerivedObject, ArtifactContextPackMaterial, ArtifactContextPackReadStore,
-        ArtifactDetailRecord, ArtifactDetailSegment,
+        ArtifactDetailDerivedObject, ArtifactDetailReadStore, ArtifactDetailRecord,
+        ArtifactDetailView, OriginKind,
     };
 
     struct MockPackReadStore {
-        material: Option<ArtifactContextPackMaterial>,
+        material: Option<ArtifactDetailView>,
     }
 
-    impl ArtifactContextPackReadStore for MockPackReadStore {
-        fn load_artifact_context_pack_material(
+    impl ArtifactDetailReadStore for MockPackReadStore {
+        fn load_artifact_detail(
             &self,
             _artifact_id: &str,
-        ) -> StorageResult<Option<ArtifactContextPackMaterial>> {
+            _include_segments: bool,
+        ) -> StorageResult<Option<ArtifactDetailView>> {
             Ok(self.material.clone())
         }
     }
@@ -388,30 +399,25 @@ mod tests {
         }
     }
 
-    fn make_segment(id: &str, text: &str) -> ArtifactDetailSegment {
-        ArtifactDetailSegment {
-            segment_id: id.to_string(),
-            participant_id: None,
-            participant_role: None,
-            sequence_no: 1,
-            text_content: text.to_string(),
-            created_at_source: None,
-        }
-    }
-
-    fn make_derived_object(id: &str, obj_type: DerivedObjectType) -> ArtifactContextDerivedObject {
-        ArtifactContextDerivedObject {
+    fn make_derived_object(id: &str, obj_type: DerivedObjectType) -> ArtifactDetailDerivedObject {
+        ArtifactDetailDerivedObject {
             derived_object_id: id.to_string(),
             derived_object_type: obj_type,
+            origin_kind: OriginKind::Inferred,
             title: Some(format!("{id} title")),
             body_text: Some(format!("{id} body")),
+            confidence_score: None,
             scope_id: "art-1".to_string(),
             scope_type: ScopeType::Artifact,
             candidate_key: None,
+            classifications: Vec::new(),
+            created_at: None,
+            valid_from: None,
+            valid_to: None,
         }
     }
 
-    fn service_with(material: Option<ArtifactContextPackMaterial>) -> ContextPackService {
+    fn service_with(material: Option<ArtifactDetailView>) -> ContextPackService {
         ContextPackService::new(Arc::new(MockPackReadStore { material }))
     }
 
@@ -430,9 +436,10 @@ mod tests {
 
     #[test]
     fn not_ready_when_enrichment_pending() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Pending),
-            segments: vec![make_segment("seg-1", "hello")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
@@ -447,13 +454,10 @@ mod tests {
 
     #[test]
     fn running_enrichment_reports_incomplete_provenance() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Running),
-            segments: vec![
-                make_segment("seg-1", "first"),
-                make_segment("seg-2", "second"),
-                make_segment("seg-3", "third"),
-            ],
+            segment_count: 3,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
@@ -467,9 +471,10 @@ mod tests {
 
     #[test]
     fn not_ready_when_completed_but_no_derived_objects() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Completed),
-            segments: vec![make_segment("seg-1", "hello")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
@@ -482,30 +487,29 @@ mod tests {
     }
 
     #[test]
-    fn partial_when_completed_with_classification_but_no_summary() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+    fn partial_when_completed_with_memory_but_no_summary() {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Completed),
-            segments: vec![make_segment("seg-1", "hello")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
-            derived_objects: vec![make_derived_object(
-                "cls-1",
-                DerivedObjectType::Classification,
-            )],
+            derived_objects: vec![make_derived_object("mem-1", DerivedObjectType::Memory)],
         }));
 
         let pack = svc.assemble(request()).unwrap().unwrap();
         assert_eq!(pack.readiness, ContextPackReadiness::Partial);
-        assert_eq!(pack.classifications.len(), 1);
+        assert_eq!(pack.memories.len(), 1);
         assert!(pack.summaries.is_empty());
     }
 
     #[test]
     fn partial_when_enrichment_partial_with_summary() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Partial),
-            segments: vec![make_segment("seg-1", "hello")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
@@ -519,12 +523,10 @@ mod tests {
 
     #[test]
     fn ready_when_completed_with_summary() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Completed),
-            segments: vec![
-                make_segment("seg-1", "first segment text"),
-                make_segment("seg-2", "second segment text"),
-            ],
+            segment_count: 2,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
@@ -544,17 +546,22 @@ mod tests {
 
     #[test]
     fn type_grouping_is_correct() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let mut summary = make_derived_object("sum-1", DerivedObjectType::Summary);
+        summary.classifications.push(ClassificationTag {
+            classification_type: "topic".to_string(),
+            classification_value: "rust".to_string(),
+        });
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Completed),
-            segments: vec![make_segment("seg-1", "text")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
             derived_objects: vec![
-                make_derived_object("sum-1", DerivedObjectType::Summary),
-                make_derived_object("cls-1", DerivedObjectType::Classification),
+                summary,
                 make_derived_object("mem-1", DerivedObjectType::Memory),
-                make_derived_object("rel-1", DerivedObjectType::Relationship),
+                make_derived_object("ent-1", DerivedObjectType::Entity),
             ],
         }));
 
@@ -562,18 +569,19 @@ mod tests {
         assert_eq!(pack.summaries.len(), 1);
         assert_eq!(pack.summaries[0].derived_object_id, "sum-1");
         assert_eq!(pack.classifications.len(), 1);
-        assert_eq!(pack.classifications[0].derived_object_id, "cls-1");
+        assert_eq!(pack.classifications[0].classification_value, "rust");
         assert_eq!(pack.memories.len(), 1);
         assert_eq!(pack.memories[0].derived_object_id, "mem-1");
-        assert_eq!(pack.relationships.len(), 1);
-        assert_eq!(pack.relationships[0].derived_object_id, "rel-1");
+        assert_eq!(pack.entities.len(), 1);
+        assert_eq!(pack.entities[0].derived_object_id, "ent-1");
     }
 
     #[test]
     fn failed_enrichment_with_objects_is_partial() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Failed),
-            segments: vec![make_segment("seg-1", "text")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
@@ -586,9 +594,10 @@ mod tests {
 
     #[test]
     fn failed_enrichment_without_objects_is_not_ready() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Failed),
-            segments: vec![make_segment("seg-1", "text")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
@@ -601,30 +610,43 @@ mod tests {
 
     #[test]
     fn memory_dedup_suppresses_variants() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: make_artifact(EnrichmentStatus::Completed),
-            segments: vec![make_segment("seg-1", "text")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
             artifact_links: Vec::new(),
             derived_objects: vec![
-                ArtifactContextDerivedObject {
+                ArtifactDetailDerivedObject {
                     derived_object_id: "mem-1".to_string(),
                     derived_object_type: DerivedObjectType::Memory,
+                    origin_kind: OriginKind::Inferred,
                     title: Some("Alice prefers tea".to_string()),
                     body_text: Some("Alice prefers tea over coffee.".to_string()),
+                    confidence_score: None,
                     scope_id: "art-1".to_string(),
                     scope_type: ScopeType::Artifact,
                     candidate_key: None,
+                    classifications: Vec::new(),
+                    created_at: None,
+                    valid_from: None,
+                    valid_to: None,
                 },
-                ArtifactContextDerivedObject {
+                ArtifactDetailDerivedObject {
                     derived_object_id: "mem-2".to_string(),
                     derived_object_type: DerivedObjectType::Memory,
+                    origin_kind: OriginKind::Inferred,
                     title: Some("alice prefers tea".to_string()),
                     body_text: Some("Alice prefers tea over coffee".to_string()),
+                    confidence_score: None,
                     scope_id: "art-1".to_string(),
                     scope_type: ScopeType::Artifact,
                     candidate_key: None,
+                    classifications: Vec::new(),
+                    created_at: None,
+                    valid_from: None,
+                    valid_to: None,
                 },
             ],
         }));
@@ -637,7 +659,7 @@ mod tests {
 
     #[test]
     fn carries_imported_note_metadata_and_links() {
-        let svc = service_with(Some(ArtifactContextPackMaterial {
+        let svc = service_with(Some(ArtifactDetailView {
             artifact: ArtifactDetailRecord {
                 artifact_id: "art-1".to_string(),
                 title: Some("Inbox".to_string()),
@@ -647,7 +669,8 @@ mod tests {
                 started_at: None,
                 ended_at: None,
             },
-            segments: vec![make_segment("seg-1", "hello")],
+            segment_count: 1,
+            segments: Vec::new(),
             imported_note_metadata: crate::storage::ImportedNoteMetadata {
                 note_path: Some("Inbox.md".to_string()),
                 properties: vec![],

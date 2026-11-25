@@ -124,6 +124,8 @@ pub fn start_enrichment_workers(
             state_store,
             derived_store,
             cross_artifact_store: None,
+            lookup_store: None,
+            writeback_store: None,
             embedding_store: None,
             embedding_provider: None,
         },
@@ -145,9 +147,11 @@ pub fn start_enrichment_workers_with_factory(
         read_store,
         state_store,
         derived_store,
-        cross_artifact_store: _,
-        embedding_store: _,
-        embedding_provider: _,
+        cross_artifact_store,
+        lookup_store,
+        writeback_store,
+        embedding_store,
+        embedding_provider,
     } = resources;
     let pid = std::process::id();
     let poll_interval = Duration::from_millis(http.enrichment_poll_interval_ms);
@@ -159,6 +163,11 @@ pub fn start_enrichment_workers_with_factory(
             let read_store = Arc::clone(&read_store);
             let state_store = Arc::clone(&state_store);
             let derived_store = Arc::clone(&derived_store);
+            let cross_artifact_store = cross_artifact_store.clone();
+            let lookup_store = lookup_store.clone();
+            let writeback_store = writeback_store.clone();
+            let embedding_store = embedding_store.clone();
+            let embedding_provider = embedding_provider.clone();
             let shutdown = shutdown.clone();
             let processor_factory = Arc::clone(&processor_factory);
             let chunking = Arc::new(ExtractionChunkingConfig {
@@ -176,9 +185,11 @@ pub fn start_enrichment_workers_with_factory(
                             read_store,
                             state_store,
                             derived_store,
-                            cross_artifact_store: None,
-                            embedding_store: None,
-                            embedding_provider: None,
+                            cross_artifact_store,
+                            lookup_store,
+                            writeback_store,
+                            embedding_store,
+                            embedding_provider,
                             processor_factory,
                         },
                         chunking,

@@ -178,7 +178,14 @@ pub fn load_artifact_for_enrichment(
     artifact_id: &str,
 ) -> StorageResult<Option<LoadedArtifactForEnrichment>> {
     let artifact_row = conn
-        .query_row_as::<(String, String, String, String, Option<String>, Option<String>)>(
+        .query_row_as::<(
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        )>(
             "SELECT artifact_id, import_id, artifact_class, source_type, title, source_conversation_key \
              FROM oa_artifact WHERE artifact_id = :1",
             &[&artifact_id],

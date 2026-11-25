@@ -12,9 +12,9 @@ use std::sync::Arc;
 use crate::embedding::EmbeddingProvider;
 use crate::object_store::ObjectStore;
 use crate::storage::{
-    ArchiveRetrievalStore, ArchiveSearchReadStore, ArtifactContextPackReadStore,
-    ArtifactDetailReadStore, ArtifactReadStore, CrossArtifactReadStore, DerivedObjectSearchStore,
-    ImportWriteStore, ReviewStore, WritebackStore,
+    ArchiveRetrievalStore, ArchiveSearchReadStore, ArtifactDetailReadStore, ArtifactReadStore,
+    CrossArtifactReadStore, DerivedObjectSearchStore, ImportWriteStore, ReviewStore,
+    WritebackOptions, WritebackStore,
 };
 
 pub struct ArchiveApplication {
@@ -35,13 +35,13 @@ pub struct ArchiveApplicationDeps {
     pub retrieval_store: Arc<dyn ArchiveRetrievalStore + Send + Sync>,
     pub search_read_store: Option<Arc<dyn ArchiveSearchReadStore + Send + Sync>>,
     pub artifact_detail_store: Option<Arc<dyn ArtifactDetailReadStore + Send + Sync>>,
-    pub context_pack_store: Option<Arc<dyn ArtifactContextPackReadStore + Send + Sync>>,
     pub cross_artifact_store: Option<Arc<dyn CrossArtifactReadStore + Send + Sync>>,
     pub object_search_store: Option<Arc<dyn DerivedObjectSearchStore + Send + Sync>>,
     pub review_store: Option<Arc<dyn ReviewStore + Send + Sync>>,
     pub object_search_embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     pub object_store: Arc<dyn ObjectStore + Send + Sync>,
     pub writeback_store: Option<Arc<dyn WritebackStore + Send + Sync>>,
+    pub writeback_options: WritebackOptions,
 }
 
 impl ArchiveApplication {
@@ -106,15 +106,15 @@ impl ArchiveApplication {
             retrieval_store,
             search_read_store,
             artifact_detail_store,
-            context_pack_store,
             cross_artifact_store,
             object_search_store,
             review_store,
             object_search_embedding_provider,
             object_store,
             writeback_store,
+            writeback_options,
         } = deps;
-        let context_pack = match (context_pack_store, cross_artifact_store) {
+        let context_pack = match (artifact_detail_store.clone(), cross_artifact_store) {
             (Some(cp), Some(ca)) => Some(
                 context_pack::ContextPackService::with_cross_artifact_store(cp, ca),
             ),
@@ -139,7 +139,8 @@ impl ArchiveApplication {
                 search::ObjectSearchService::new(store, object_search_embedding_provider.clone())
             }),
             review: review_store.map(review::ReviewService::new),
-            writeback: writeback_store.map(writeback::WritebackService::new),
+            writeback: writeback_store
+                .map(|store| writeback::WritebackService::with_options(store, writeback_options)),
         }
     }
 }

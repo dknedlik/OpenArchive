@@ -89,24 +89,38 @@ fn search_archive_clamps_limit() {
 }
 
 #[test]
-fn store_memory_requires_artifact_id() {
-    let response = call_tool(
+fn store_memory_accepts_standalone_live_memory_and_validates_type() {
+    let ok_response = call_tool(
         &test_app(),
         json!({
             "name": "store_memory",
             "arguments": {
                 "title": "Memory",
                 "body_text": "Remember this",
-                "memory_type": "fact"
+                "memory_type": "decision"
             }
         }),
     );
-
-    assert_eq!(response["isError"], Value::Bool(true));
+    assert_eq!(ok_response["isError"], Value::Bool(false));
     assert_eq!(
-        response["structuredContent"]["message"],
-        "store_memory requires artifact_id"
+        ok_response["structuredContent"]["stored"],
+        Value::Bool(true)
     );
+    assert_eq!(ok_response["structuredContent"]["action"], "added");
+
+    let bad_response = call_tool(
+        &test_app(),
+        json!({
+            "name": "store_memory",
+            "arguments": {
+                "title": "Memory",
+                "body_text": "Remember this",
+                "memory_type": "not_a_real_type"
+            }
+        }),
+    );
+    assert_eq!(bad_response["isError"], Value::Bool(true));
+    assert_eq!(bad_response["structuredContent"]["code"], "invalid_params");
 }
 
 #[test]
@@ -118,7 +132,7 @@ fn link_objects_rejects_self_links() {
             "arguments": {
                 "source_object_id": "dobj-1",
                 "target_object_id": "dobj-1",
-                "link_type": "same_as"
+                "link_type": "supports"
             }
         }),
     );
@@ -233,7 +247,7 @@ fn get_artifact_summary_text_prefers_payload_shape_over_found_flag() {
     let text = response["content"][0]["text"]
         .as_str()
         .expect("artifact text");
-    assert!(text.starts_with("artifact: 1 summaries, 1 classifications, 1 memories, 0 segments"));
+    assert!(text.starts_with("artifact: 1 summaries, 1 entities, 1 memories, 0 segments"));
     assert!(text.contains("\"artifact_id\": \"artifact-1\""));
     assert!(response["structuredContent"]["artifact"]["segments"].is_null());
     assert!(response["structuredContent"]["artifact"]["returned_segment_count"].is_null());
@@ -258,8 +272,9 @@ fn get_context_pack_summary_text_prefers_payload_shape_over_found_flag() {
     let text = response["content"][0]["text"]
         .as_str()
         .expect("context pack text");
-    assert!(text
-        .starts_with("context pack: 0 summaries, 0 classifications, 0 memories, 0 relationships"));
+    assert!(
+        text.starts_with("context pack: 0 summaries, 0 classifications, 0 memories, 0 entities")
+    );
     assert!(text.contains("\"context_pack\""));
 }
 
@@ -386,7 +401,7 @@ impl crate::storage::ArchiveSearchReadStore for MockSearchReadStore {
         _filters: &crate::storage::SearchFilters,
     ) -> crate::error::StorageResult<Vec<crate::storage::ArchiveSearchCandidate>> {
         Ok(vec![crate::storage::ArchiveSearchCandidate {
-            artifact_id: "artifact-1".to_string(),
+            artifact_id: Some("artifact-1".to_string()),
             match_record_id: "artifact-1".to_string(),
             match_kind: crate::storage::SearchCandidateKind::ArtifactTitle,
             snippet: "title".to_string(),
@@ -416,6 +431,7 @@ impl crate::storage::ArtifactDetailReadStore for MockArtifactDetailStore {
     fn load_artifact_detail(
         &self,
         artifact_id: &str,
+        _include_segments: bool,
     ) -> crate::error::StorageResult<Option<crate::storage::ArtifactDetailView>> {
         if artifact_id == "missing" {
             return Ok(None);
@@ -430,6 +446,7 @@ impl crate::storage::ArtifactDetailReadStore for MockArtifactDetailStore {
                 started_at: None,
                 ended_at: None,
             },
+            segment_count: 1,
             segments: vec![crate::storage::ArtifactDetailSegment {
                 segment_id: "seg-1".to_string(),
                 participant_id: None,
@@ -442,23 +459,47 @@ impl crate::storage::ArtifactDetailReadStore for MockArtifactDetailStore {
                 crate::storage::ArtifactDetailDerivedObject {
                     derived_object_id: "sum-1".to_string(),
                     derived_object_type: crate::storage::DerivedObjectType::Summary,
+                    origin_kind: crate::storage::OriginKind::Inferred,
                     title: Some("Summary".to_string()),
                     body_text: Some("Summary body".to_string()),
                     confidence_score: None,
+                    scope_id: artifact_id.to_string(),
+                    scope_type: crate::storage::ScopeType::Artifact,
+                    candidate_key: None,
+                    classifications: Vec::new(),
+                    created_at: None,
+                    valid_from: None,
+                    valid_to: None,
                 },
                 crate::storage::ArtifactDetailDerivedObject {
-                    derived_object_id: "cls-1".to_string(),
-                    derived_object_type: crate::storage::DerivedObjectType::Classification,
-                    title: Some("Classification".to_string()),
-                    body_text: Some("Classification body".to_string()),
+                    derived_object_id: "ent-1".to_string(),
+                    derived_object_type: crate::storage::DerivedObjectType::Entity,
+                    origin_kind: crate::storage::OriginKind::Inferred,
+                    title: Some("Entity".to_string()),
+                    body_text: Some("Entity body".to_string()),
                     confidence_score: None,
+                    scope_id: "entity:entity:other".to_string(),
+                    scope_type: crate::storage::ScopeType::Global,
+                    candidate_key: Some("entity:entity:other".to_string()),
+                    classifications: Vec::new(),
+                    created_at: None,
+                    valid_from: None,
+                    valid_to: None,
                 },
                 crate::storage::ArtifactDetailDerivedObject {
                     derived_object_id: "mem-1".to_string(),
                     derived_object_type: crate::storage::DerivedObjectType::Memory,
+                    origin_kind: crate::storage::OriginKind::Inferred,
                     title: Some("Memory".to_string()),
                     body_text: Some("Memory body".to_string()),
                     confidence_score: None,
+                    scope_id: artifact_id.to_string(),
+                    scope_type: crate::storage::ScopeType::Artifact,
+                    candidate_key: None,
+                    classifications: Vec::new(),
+                    created_at: None,
+                    valid_from: None,
+                    valid_to: None,
                 },
             ],
             imported_note_metadata: crate::storage::ImportedNoteMetadata {
@@ -529,15 +570,16 @@ impl crate::storage::ArtifactDetailReadStore for MockArtifactDetailStore {
 
 struct MockContextPackStore;
 
-impl crate::storage::ArtifactContextPackReadStore for MockContextPackStore {
-    fn load_artifact_context_pack_material(
+impl crate::storage::ArtifactDetailReadStore for MockContextPackStore {
+    fn load_artifact_detail(
         &self,
         artifact_id: &str,
-    ) -> crate::error::StorageResult<Option<crate::storage::ArtifactContextPackMaterial>> {
+        _include_segments: bool,
+    ) -> crate::error::StorageResult<Option<crate::storage::ArtifactDetailView>> {
         if artifact_id == "missing" {
             return Ok(None);
         }
-        Ok(Some(crate::storage::ArtifactContextPackMaterial {
+        Ok(Some(crate::storage::ArtifactDetailView {
             artifact: crate::storage::ArtifactDetailRecord {
                 artifact_id: artifact_id.to_string(),
                 title: Some("Artifact".to_string()),
@@ -547,6 +589,7 @@ impl crate::storage::ArtifactContextPackReadStore for MockContextPackStore {
                 started_at: None,
                 ended_at: None,
             },
+            segment_count: 0,
             segments: vec![],
             imported_note_metadata: crate::storage::ImportedNoteMetadata {
                 note_path: Some("Inbox.md".to_string()),
@@ -615,6 +658,7 @@ impl crate::storage::DerivedObjectSearchStore for MockObjectSearchStore {
     fn get_related_objects(
         &self,
         _derived_object_id: &str,
+        _include_inactive: bool,
         _limit: usize,
     ) -> crate::error::StorageResult<Vec<crate::storage::GraphRelatedEntry>> {
         Ok(vec![])
@@ -695,15 +739,31 @@ struct MockWritebackStore;
 impl crate::storage::WritebackStore for MockWritebackStore {
     fn store_agent_memory(
         &self,
-        _memory: &crate::storage::NewAgentMemory,
-    ) -> crate::error::StorageResult<()> {
-        Ok(())
+        memory: &crate::storage::ResolvedAgentMemory,
+        _options: crate::storage::WritebackOptions,
+    ) -> crate::error::StorageResult<crate::storage::WritebackResult> {
+        Ok(crate::storage::WritebackResult {
+            action: crate::storage::WritebackAction::Added,
+            derived_object_id: memory.derived_object_id.clone(),
+            artifact_id: Some(
+                memory
+                    .artifact_id
+                    .clone()
+                    .unwrap_or_else(|| "live-art-1".to_string()),
+            ),
+            queued_embed_job_id: None,
+            queued_reconcile_job_id: None,
+        })
     }
 
     fn store_archive_link(
         &self,
-        _link: &crate::storage::NewArchiveLink,
-    ) -> crate::error::StorageResult<()> {
+        link: &crate::storage::NewArchiveLink,
+    ) -> crate::error::StorageResult<String> {
+        Ok(link.archive_link_id.clone())
+    }
+
+    fn invalidate_archive_link(&self, _archive_link_id: &str) -> crate::error::StorageResult<()> {
         Ok(())
     }
 
@@ -716,9 +776,16 @@ impl crate::storage::WritebackStore for MockWritebackStore {
 
     fn store_agent_entity(
         &self,
-        _entity: &crate::storage::NewAgentEntity,
-    ) -> crate::error::StorageResult<()> {
-        Ok(())
+        entity: &crate::storage::ResolvedAgentEntity,
+        _options: crate::storage::WritebackOptions,
+    ) -> crate::error::StorageResult<crate::storage::WritebackResult> {
+        Ok(crate::storage::WritebackResult {
+            action: crate::storage::WritebackAction::Added,
+            derived_object_id: entity.derived_object_id.clone(),
+            artifact_id: entity.support_artifact_id.clone(),
+            queued_embed_job_id: None,
+            queued_reconcile_job_id: None,
+        })
     }
 }
 
@@ -810,20 +877,28 @@ impl crate::storage::DerivedObjectSearchStore for FatBodyObjectSearchStore {
     fn get_related_objects(
         &self,
         _derived_object_id: &str,
+        _include_inactive: bool,
         _limit: usize,
     ) -> crate::error::StorageResult<Vec<crate::storage::GraphRelatedEntry>> {
         let body = "x".repeat(self.body_chars);
         Ok((0..self.count)
             .map(|i| crate::storage::GraphRelatedEntry {
+                archive_link_id: Some(format!("alink-{i}")),
+                direction: Some(crate::storage::LinkDirection::Outgoing),
                 derived_object_id: format!("n{i}"),
-                artifact_id: "art-1".to_string(),
+                artifact_id: Some("art-1".to_string()),
                 derived_object_type: crate::storage::DerivedObjectType::Memory,
+                object_status: crate::storage::ObjectStatus::Active,
                 title: Some(format!("memory {i}")),
                 body_text: Some(body.clone()),
                 relation_kind: "archive_link".to_string(),
-                link_type: Some("same_topic".to_string()),
+                link_type: Some(crate::storage::ArchiveLinkType::RelatedTo),
+                predicate: None,
                 confidence_score: Some(0.9),
                 rationale: Some("r".to_string()),
+                valid_from: None,
+                valid_to: None,
+                invalidated_at: None,
             })
             .collect())
     }

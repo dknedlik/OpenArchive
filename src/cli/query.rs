@@ -273,10 +273,11 @@ pub(crate) fn search_command(args: SearchArgs) -> anyhow::Result<()> {
             .map(|ts| ts.split('T').next().unwrap_or(ts))
             .map(|s| format!(" [{}]", s))
             .unwrap_or_default();
+        let target_label = hit.artifact_id.as_deref().unwrap_or("global");
         // Score formatted to 2 decimal places as per requirements
         println!(
             "{:.2} {} {}{}",
-            hit.score, match_kind_str, hit.artifact_id, date_str
+            hit.score, match_kind_str, target_label, date_str
         );
         println!("  {}", snippet);
     }

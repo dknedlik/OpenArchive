@@ -44,8 +44,8 @@ pub use archive_retrieval_store::ArchiveRetrievalStore;
 pub use artifact_store::{ArtifactReadStore, ArtifactStore};
 pub use composite_search_store::CompositeDerivedObjectSearchStore;
 pub use derivation_store::{
-    DerivationStore, DerivationWriteResult, DerivedMetadataWriteStore, WriteDerivationAttempt,
-    WriteDerivedObject,
+    rewrite_embed_job_for_resolved_ids, validate_derivation_attempt_structure, DerivationStore,
+    DerivationWriteResult, DerivedMetadataWriteStore, WriteDerivationAttempt, WriteDerivedObject,
 };
 pub use embedding_store::DerivedObjectEmbeddingStore;
 pub use enrichment_state_store::EnrichmentStateStore;
@@ -63,13 +63,11 @@ pub use postgres::{
     PostgresOperatorStore, PostgresRetrievalReadStore, PostgresWritebackStore,
 };
 pub use retrieval_read_store::{
-    ArchiveSearchCandidate, ArchiveSearchReadStore, ArtifactContextDerivedObject,
-    ArtifactContextPackMaterial, ArtifactContextPackReadStore, ArtifactDetailDerivedObject,
+    ArchiveSearchCandidate, ArchiveSearchReadStore, ArtifactDetailDerivedObject,
     ArtifactDetailReadStore, ArtifactDetailRecord, ArtifactDetailSegment, ArtifactDetailView,
     CrossArtifactReadStore, DerivedObjectLookupStore, DerivedObjectSearchResult,
     DerivedObjectSearchStore, GraphRelatedEntry, MvpRetrievalReadStore, ObjectSearchFilters,
-    RelatedDerivedObject, RelatedDerivedObjectEmbeddingMatch, SearchCandidateKind, SearchFilters,
-    VectorSearchHit, VectorSearchStore,
+    SearchCandidateKind, SearchFilters, VectorSearchHit, VectorSearchStore,
 };
 pub use review_read_store::{
     NewReviewDecision, ReviewCandidate, ReviewDecisionStatus, ReviewItemKind, ReviewQueueFilters,
@@ -81,10 +79,12 @@ pub use sqlite::{
     SqliteImportWriteStore, SqliteOperatorStore, SqliteRetrievalReadStore, SqliteWritebackStore,
 };
 pub use types::{
+    canonical_entity_key, canonicalize_entity_type_lossy, normalize_entity_lookup_key,
+    normalize_entity_type, normalize_memory_type, ArchiveLinkFamily, ArchiveLinkType,
     ArchiveStatusSnapshot, ArtifactClass, ArtifactEnrichmentCount, ArtifactExtractPayload,
     ArtifactExtractionResult, ArtifactIngestResult, ArtifactLinkRecord, ArtifactLinkType,
     ArtifactListFilters, ArtifactListItem, ArtifactReconcilePayload, ArtifactSourceCount,
-    ArtifactStatus, CandidateEntity, CandidateRelationship, ClaimedJob, ClassificationObjectJson,
+    ArtifactStatus, CandidateEntity, CandidateRelationship, ClaimedJob, ClassificationTag,
     ConversationWindowRef, DerivationRunStatus, DerivationRunType, DerivedObjectEmbeddingItem,
     DerivedObjectEmbeddingPayload, DerivedObjectPayload, DerivedObjectType, EnrichmentJobCount,
     EnrichmentStatus, EnrichmentTier, EntityObjectJson, ExtractedClassification, ExtractedMemory,
@@ -92,17 +92,19 @@ pub use types::{
     ImportedNoteLinkResolutionStatus, ImportedNoteLinkTargetKind, ImportedNoteMetadata,
     ImportedNoteMetadataWriteSet, ImportedNotePropertyRecord, ImportedNotePropertyValueKind,
     ImportedNoteTagRecord, ImportedNoteTagSourceKind, InputScopeType, JobStatus, JobType,
-    LoadedArtifactForEnrichment, LoadedArtifactRecord, LoadedParticipant, LoadedSegment,
-    MemoryObjectJson, NewArtifact, NewDerivationRun, NewDerivedObject, NewDerivedObjectEmbedding,
-    NewEnrichmentBatch, NewEnrichmentJob, NewImport, NewImportObjectRef, NewImportedNoteAlias,
-    NewImportedNoteLink, NewImportedNoteProperty, NewImportedNoteTag, NewParticipant, NewSegment,
-    ObjectStatus, OriginKind, PayloadFormat, PersistedEnrichmentBatch, ReconciliationDecision,
-    ReconciliationDecisionKind, RelationshipObjectJson, RetrievalIntent, RetrievedContextItem,
-    RetryOutcome, ScopeType, SegmentSpanRef, SegmentType, SourceType, SummaryObjectJson,
-    TimelineEntry, TimelineFilters, TopicThreadRef,
+    LinkDirection, LoadedArtifactForEnrichment, LoadedArtifactRecord, LoadedParticipant,
+    LoadedSegment, MemoryObjectJson, NewArtifact, NewDerivationRun, NewDerivedObject,
+    NewDerivedObjectEmbedding, NewEnrichmentBatch, NewEnrichmentJob, NewImport, NewImportObjectRef,
+    NewImportedNoteAlias, NewImportedNoteLink, NewImportedNoteProperty, NewImportedNoteTag,
+    NewObjectSupport, NewParticipant, NewSegment, ObjectReconcilePayload, ObjectStatus, OriginKind,
+    PayloadFormat, PersistedEnrichmentBatch, ReconciliationDecision, ReconciliationDecisionKind,
+    RetrievalIntent, RetrievedContextItem, RetryOutcome, ScopeType, SegmentSpanRef, SegmentType,
+    SourceType, SummaryObjectJson, TimelineEntry, TimelineFilters, TopicThreadRef,
+    CANONICAL_ENTITY_TYPES, CANONICAL_MEMORY_TYPES,
 };
 pub use writeback_store::{
-    NewAgentEntity, NewAgentMemory, NewArchiveLink, UpdateObjectStatus, WritebackStore,
+    NewAgentEntity, NewAgentMemory, NewArchiveLink, ResolvedAgentEntity, ResolvedAgentMemory,
+    UpdateObjectStatus, WritebackAction, WritebackOptions, WritebackResult, WritebackStore,
 };
 
 use crate::error::StorageResult;

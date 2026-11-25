@@ -251,7 +251,7 @@ impl ReviewWriteStore for SqliteRetrievalReadStore {
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(1)?,
                         parse_source_type(row.get(2)?)?,
                     ))
                 },
@@ -261,6 +261,13 @@ impl ReviewWriteStore for SqliteRetrievalReadStore {
         let Some((artifact_id_value, import_id, source_type)) = row else {
             return Err(StorageError::InvalidDerivationWrite {
                 detail: format!("artifact {artifact_id} not found for retry"),
+            });
+        };
+        let Some(import_id) = import_id else {
+            return Err(StorageError::InvalidDerivationWrite {
+                detail: format!(
+                    "artifact {artifact_id} is a live session without an import payload and cannot be re-extracted"
+                ),
             });
         };
 

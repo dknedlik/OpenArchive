@@ -46,8 +46,13 @@ pub fn sync_reconcile_links_for_archive_links(
             continue;
         };
 
-        let source_artifact_id: String = row.get(0);
-        let target_artifact_id: String = row.get(1);
+        let source_artifact_id: Option<String> = row.get(0);
+        let target_artifact_id: Option<String> = row.get(1);
+        let (Some(source_artifact_id), Some(target_artifact_id)) =
+            (source_artifact_id, target_artifact_id)
+        else {
+            continue;
+        };
         if source_artifact_id == target_artifact_id {
             continue;
         }
@@ -56,7 +61,9 @@ pub fn sync_reconcile_links_for_archive_links(
         let label: String = row.get(3);
         let link_value = format!(
             "{}:{}:{}",
-            archive_link.link_type, derived_object_type, label
+            archive_link.link_type.as_str(),
+            derived_object_type,
+            label
         );
 
         insert_artifact_link(

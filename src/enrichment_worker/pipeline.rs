@@ -8,8 +8,8 @@ use crate::processor::ArtifactProcessorFactory;
 use crate::shutdown::ShutdownToken;
 use crate::storage::{
     ArtifactReadStore, CrossArtifactReadStore, DerivedMetadataWriteStore,
-    DerivedObjectEmbeddingStore, EnrichmentJobLifecycleStore, EnrichmentStateStore, EnrichmentTier,
-    JobType,
+    DerivedObjectEmbeddingStore, DerivedObjectLookupStore, EnrichmentJobLifecycleStore,
+    EnrichmentStateStore, EnrichmentTier, JobType, WritebackStore,
 };
 use log::{debug, error, info};
 use std::sync::Arc;
@@ -29,6 +29,8 @@ pub fn start_enrichment_pipeline(
         state_store,
         derived_store,
         cross_artifact_store,
+        lookup_store,
+        writeback_store,
         embedding_store,
         embedding_provider,
     } = resources;
@@ -44,6 +46,8 @@ pub fn start_enrichment_pipeline(
         state_store: Arc::clone(&state_store),
         derived_store: Arc::clone(&derived_store),
         cross_artifact_store: cross_artifact_store.clone(),
+        lookup_store: lookup_store.clone(),
+        writeback_store: writeback_store.clone(),
         embedding_store: embedding_store.clone(),
         embedding_provider: embedding_provider.clone(),
         processor_factory: Arc::clone(&processor_factory),
@@ -61,6 +65,8 @@ pub fn start_enrichment_pipeline(
                 state_store: Arc::clone(&state_store),
                 derived_store: Arc::clone(&derived_store),
                 cross_artifact_store: cross_artifact_store.clone(),
+                lookup_store: lookup_store.clone(),
+                writeback_store: writeback_store.clone(),
                 embedding_store: embedding_store.clone(),
                 embedding_provider: embedding_provider.clone(),
                 processor_factory: Arc::clone(&processor_factory),
@@ -76,6 +82,8 @@ pub fn start_enrichment_pipeline(
                 state_store: Arc::clone(&state_store),
                 derived_store: Arc::clone(&derived_store),
                 cross_artifact_store: cross_artifact_store.clone(),
+                lookup_store: lookup_store.clone(),
+                writeback_store: writeback_store.clone(),
                 embedding_store: embedding_store.clone(),
                 embedding_provider: embedding_provider.clone(),
                 processor_factory: Arc::clone(&processor_factory),
@@ -124,6 +132,20 @@ pub fn start_enrichment_pipeline(
         ),
     };
 
+    if reconcile_workers > 0 && lookup_store.is_some() && writeback_store.is_some() {
+        handles.extend(spawn_direct_stage_workers(DirectStageWorkerConfig {
+            pid,
+            stage_name: "object_reconcile",
+            job_type: JobType::ObjectReconcile,
+            execution_mode: InferenceExecutionMode::Direct,
+            worker_count: 1,
+            resources: Arc::clone(&direct_resources),
+            chunking: Arc::clone(&chunking),
+            poll_interval,
+            shutdown: shutdown.clone(),
+        })?);
+    }
+
     if embedding_workers > 0 {
         if let (Some(embedding_store), Some(embedding_provider)) =
             (embedding_store, embedding_provider)
@@ -132,6 +154,7 @@ pub fn start_enrichment_pipeline(
                 pid,
                 embedding_workers,
                 Arc::clone(&job_store),
+                lookup_store.clone(),
                 embedding_store,
                 embedding_provider,
                 poll_interval,
@@ -185,6 +208,8 @@ struct BatchWorkerConfig {
     state_store: Arc<dyn EnrichmentStateStore>,
     derived_store: Arc<dyn DerivedMetadataWriteStore>,
     cross_artifact_store: Option<Arc<dyn CrossArtifactReadStore + Send + Sync>>,
+    lookup_store: Option<Arc<dyn DerivedObjectLookupStore>>,
+    writeback_store: Option<Arc<dyn WritebackStore>>,
     embedding_store: Option<Arc<dyn DerivedObjectEmbeddingStore>>,
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     processor_factory: Arc<dyn ArtifactProcessorFactory>,
@@ -204,6 +229,8 @@ fn spawn_reconcile_batch_workers(
         state_store,
         derived_store,
         cross_artifact_store,
+        lookup_store,
+        writeback_store,
         embedding_store,
         embedding_provider,
         processor_factory,
@@ -218,6 +245,8 @@ fn spawn_reconcile_batch_workers(
         state_store,
         derived_store,
         cross_artifact_store,
+        lookup_store,
+        writeback_store,
         embedding_store,
         embedding_provider,
         processor_factory,
@@ -246,6 +275,8 @@ fn spawn_extract_batch_workers(
         state_store,
         derived_store,
         cross_artifact_store: _,
+        lookup_store: _,
+        writeback_store: _,
         embedding_store: _,
         embedding_provider: _,
         processor_factory,
@@ -260,6 +291,8 @@ fn spawn_extract_batch_workers(
         state_store,
         derived_store,
         cross_artifact_store: None,
+        lookup_store: None,
+        writeback_store: None,
         embedding_store: None,
         embedding_provider: None,
         processor_factory,
@@ -377,10 +410,12 @@ fn direct_stage_worker_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_embedding_workers(
     pid: u32,
     worker_count: usize,
     job_store: Arc<dyn EnrichmentJobLifecycleStore>,
+    lookup_store: Option<Arc<dyn DerivedObjectLookupStore>>,
     embedding_store: Arc<dyn DerivedObjectEmbeddingStore>,
     embedding_provider: Arc<dyn EmbeddingProvider>,
     poll_interval: Duration,
@@ -390,6 +425,7 @@ fn spawn_embedding_workers(
         .map(|i| {
             let worker_id = format!("enrichment:{}:embed:{}", pid, i);
             let job_store = Arc::clone(&job_store);
+            let lookup_store = lookup_store.clone();
             let embedding_store = Arc::clone(&embedding_store);
             let embedding_provider = Arc::clone(&embedding_provider);
             let shutdown = shutdown.clone();
@@ -400,6 +436,7 @@ fn spawn_embedding_workers(
                     embedding_worker_loop(
                         worker_id,
                         job_store.as_ref(),
+                        lookup_store.as_deref(),
                         embedding_store.as_ref(),
                         embedding_provider.as_ref(),
                         poll_interval,

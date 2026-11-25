@@ -614,7 +614,7 @@ fn print_backend_results(label: &str, results: &[DerivedObjectSearchResult]) {
             index + 1,
             result.derived_object_type.as_str(),
             title,
-            result.artifact_id,
+            result.artifact_id.as_deref().unwrap_or("global"),
             result
                 .candidate_key
                 .as_ref()

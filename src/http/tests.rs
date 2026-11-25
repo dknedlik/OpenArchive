@@ -469,13 +469,13 @@ fn test_app(store: MockStore) -> Arc<ArchiveApplication> {
         retrieval_store,
         search_read_store: None,
         artifact_detail_store: None,
-        context_pack_store: None,
         cross_artifact_store: None,
         object_search_store: None,
         review_store: Some(review_store),
         object_search_embedding_provider: None,
         object_store,
         writeback_store: None,
+        writeback_options: crate::storage::WritebackOptions::default(),
     }))
 }
 

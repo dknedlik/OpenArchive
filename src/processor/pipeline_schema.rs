@@ -32,7 +32,7 @@ pub(crate) fn reconciliation_output_schema() -> serde_json::Value {
                                 "insufficient_evidence"
                             ]
                         },
-                        "target_kind": { "type": "string", "enum": ["memory", "entity", "relationship"] },
+                        "target_kind": { "type": "string", "enum": ["memory", "entity"] },
                         "target_key": { "type": "string", "minLength": 1 },
                         "matched_object_id": { "type": "string", "minLength": 1 },
                         "rationale": { "type": "string", "minLength": 1 }

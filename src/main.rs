@@ -176,53 +176,68 @@ fn serve() -> Result<(), anyhow::Error> {
         }
     );
 
-    let enrichment_workers = if enrichment_worker_count > 0 {
-        match inference_mode {
-            InferenceExecutionMode::Batch => {
-                let pipeline_config = EnrichmentPipelineConfig::from_env()
-                    .context("failed to load enrichment pipeline configuration")?;
-                log::info!("Starting enrichment pipeline in batch mode");
-                start_enrichment_pipeline(
-                    &pipeline_config,
-                    inference_mode,
-                    open_archive::enrichment_worker::EnrichmentPipelineResources {
-                        job_store: Arc::clone(&services.enrichment_store),
-                        read_store: Arc::clone(&services.read_store),
-                        state_store: Arc::clone(&services.state_store),
-                        derived_store: Arc::clone(&services.derived_store),
-                        cross_artifact_store: services.cross_artifact_store.clone(),
-                        embedding_store: services.embedding_store.clone(),
-                        embedding_provider: services.embedding_provider.clone(),
-                    },
-                    shutdown.clone(),
-                    Arc::clone(&services.processor_factory),
-                )?
+    let enrichment_workers =
+        if enrichment_worker_count > 0 {
+            match inference_mode {
+                InferenceExecutionMode::Batch => {
+                    let pipeline_config = EnrichmentPipelineConfig::from_env()
+                        .context("failed to load enrichment pipeline configuration")?;
+                    log::info!("Starting enrichment pipeline in batch mode");
+                    start_enrichment_pipeline(
+                        &pipeline_config,
+                        inference_mode,
+                        open_archive::enrichment_worker::EnrichmentPipelineResources {
+                            job_store: Arc::clone(&services.enrichment_store),
+                            read_store: Arc::clone(&services.read_store),
+                            state_store: Arc::clone(&services.state_store),
+                            derived_store: Arc::clone(&services.derived_store),
+                            cross_artifact_store: services.cross_artifact_store.clone(),
+                            lookup_store: services.lookup_store.clone().map(|s| {
+                                s as Arc<dyn open_archive::storage::DerivedObjectLookupStore>
+                            }),
+                            writeback_store: services
+                                .writeback_store
+                                .clone()
+                                .map(|s| s as Arc<dyn open_archive::storage::WritebackStore>),
+                            embedding_store: services.embedding_store.clone(),
+                            embedding_provider: services.embedding_provider.clone(),
+                        },
+                        shutdown.clone(),
+                        Arc::clone(&services.processor_factory),
+                    )?
+                }
+                InferenceExecutionMode::Direct => {
+                    let pipeline_config = EnrichmentPipelineConfig::from_env()
+                        .context("failed to load enrichment pipeline configuration")?;
+                    log::info!("Starting enrichment pipeline in direct mode");
+                    start_enrichment_pipeline(
+                        &pipeline_config,
+                        inference_mode,
+                        open_archive::enrichment_worker::EnrichmentPipelineResources {
+                            job_store: Arc::clone(&services.enrichment_store),
+                            read_store: Arc::clone(&services.read_store),
+                            state_store: Arc::clone(&services.state_store),
+                            derived_store: Arc::clone(&services.derived_store),
+                            cross_artifact_store: services.cross_artifact_store.clone(),
+                            lookup_store: services.lookup_store.clone().map(|s| {
+                                s as Arc<dyn open_archive::storage::DerivedObjectLookupStore>
+                            }),
+                            writeback_store: services
+                                .writeback_store
+                                .clone()
+                                .map(|s| s as Arc<dyn open_archive::storage::WritebackStore>),
+                            embedding_store: services.embedding_store.clone(),
+                            embedding_provider: services.embedding_provider.clone(),
+                        },
+                        shutdown.clone(),
+                        Arc::clone(&services.processor_factory),
+                    )?
+                }
             }
-            InferenceExecutionMode::Direct => {
-                let pipeline_config = EnrichmentPipelineConfig::from_env()
-                    .context("failed to load enrichment pipeline configuration")?;
-                log::info!("Starting enrichment pipeline in direct mode");
-                start_enrichment_pipeline(
-                    &pipeline_config,
-                    inference_mode,
-                    open_archive::enrichment_worker::EnrichmentPipelineResources {
-                        job_store: Arc::clone(&services.enrichment_store),
-                        read_store: Arc::clone(&services.read_store),
-                        state_store: Arc::clone(&services.state_store),
-                        derived_store: Arc::clone(&services.derived_store),
-                        cross_artifact_store: services.cross_artifact_store.clone(),
-                        embedding_store: services.embedding_store.clone(),
-                        embedding_provider: services.embedding_provider.clone(),
-                    },
-                    shutdown.clone(),
-                    Arc::clone(&services.processor_factory),
-                )?
-            }
-        }
-    } else {
-        log::info!("Enrichment workers disabled (OA_ENRICHMENT_WORKERS=0)");
-        Vec::new()
-    };
+        } else {
+            log::info!("Enrichment workers disabled (OA_ENRICHMENT_WORKERS=0)");
+            Vec::new()
+        };
     let mut workers = Vec::with_capacity(request_worker_count);
     for worker_index in 0..request_worker_count {
         let server = Arc::clone(&server);
@@ -371,6 +386,14 @@ fn enrich_command(args: EnrichArgs) -> Result<(), anyhow::Error> {
             state_store: Arc::clone(&services.state_store),
             derived_store: Arc::clone(&services.derived_store),
             cross_artifact_store: services.cross_artifact_store.clone(),
+            lookup_store: services
+                .lookup_store
+                .clone()
+                .map(|s| s as Arc<dyn open_archive::storage::DerivedObjectLookupStore>),
+            writeback_store: services
+                .writeback_store
+                .clone()
+                .map(|s| s as Arc<dyn open_archive::storage::WritebackStore>),
             embedding_store: services.embedding_store.clone(),
             embedding_provider: services.embedding_provider.clone(),
         },
@@ -757,13 +780,13 @@ mod tests {
             retrieval_store,
             search_read_store: None,
             artifact_detail_store: None,
-            context_pack_store: None,
             cross_artifact_store: None,
             object_search_store: None,
             review_store: None,
             object_search_embedding_provider: None,
             object_store,
             writeback_store: None,
+            writeback_options: open_archive::storage::WritebackOptions::default(),
         }))
     }
 }

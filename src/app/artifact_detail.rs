@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use crate::error::{OpenArchiveError, Result};
 use crate::storage::{
-    ArtifactDetailReadStore, ArtifactLinkRecord, DerivedObjectType, EnrichmentStatus,
-    ImportedNoteLinkRecord, ImportedNoteMetadata, ParticipantRole, SourceType,
+    ArtifactDetailReadStore, ArtifactLinkRecord, ClassificationTag, DerivedObjectType,
+    EnrichmentStatus, ImportedNoteLinkRecord, ImportedNoteMetadata, OriginKind, ParticipantRole,
+    SourceType,
 };
 
 pub const DEFAULT_SEGMENT_LIMIT: usize = 50;
@@ -31,9 +32,18 @@ pub struct ArtifactDetailSegmentView {
 pub struct ArtifactDetailDerivedObjectView {
     pub derived_object_id: String,
     pub derived_object_type: DerivedObjectType,
+    pub origin_kind: OriginKind,
     pub title: Option<String>,
     pub body_text: Option<String>,
     pub confidence_score: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub classifications: Vec<ClassificationTag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -70,19 +80,18 @@ impl ArtifactDetailService {
     pub fn get(&self, request: ArtifactDetailRequest) -> Result<Option<ArtifactDetailResponse>> {
         let Some(detail) = self
             .read_store
-            .load_artifact_detail(&request.artifact_id)
+            .load_artifact_detail(&request.artifact_id, request.include_segments)
             .map_err(OpenArchiveError::from)?
         else {
             return Ok(None);
         };
 
-        let total_segments = detail.segments.len();
+        let total_segments = detail.segment_count;
         let (segments, segment_offset, segment_limit) = if request.include_segments {
-            let segment_offset = request.segment_offset.min(total_segments);
+            let loaded_len = detail.segments.len();
+            let segment_offset = request.segment_offset.min(loaded_len);
             let segment_limit = request.segment_limit.max(1);
-            let segment_end = segment_offset
-                .saturating_add(segment_limit)
-                .min(total_segments);
+            let segment_end = segment_offset.saturating_add(segment_limit).min(loaded_len);
             (
                 detail.segments[segment_offset..segment_end].to_vec(),
                 segment_offset,
@@ -125,9 +134,14 @@ impl ArtifactDetailService {
                 .map(|obj| ArtifactDetailDerivedObjectView {
                     derived_object_id: obj.derived_object_id,
                     derived_object_type: obj.derived_object_type,
+                    origin_kind: obj.origin_kind,
                     title: obj.title,
                     body_text: obj.body_text,
                     confidence_score: obj.confidence_score,
+                    classifications: obj.classifications,
+                    created_at: obj.created_at,
+                    valid_from: obj.valid_from,
+                    valid_to: obj.valid_to,
                 })
                 .collect(),
         }))
@@ -151,6 +165,7 @@ mod tests {
         fn load_artifact_detail(
             &self,
             _artifact_id: &str,
+            _include_segments: bool,
         ) -> StorageResult<Option<ArtifactDetailView>> {
             Ok(self.detail.clone())
         }
@@ -187,6 +202,7 @@ mod tests {
                 started_at: Some("2025-03-14T10:22:00Z".to_string()),
                 ended_at: Some("2025-03-14T10:45:00Z".to_string()),
             },
+            segment_count: 2,
             segments: vec![
                 ArtifactDetailSegment {
                     segment_id: "seg-1".to_string(),
@@ -208,9 +224,17 @@ mod tests {
             derived_objects: vec![crate::storage::ArtifactDetailDerivedObject {
                 derived_object_id: "derived-1".to_string(),
                 derived_object_type: DerivedObjectType::Summary,
+                origin_kind: OriginKind::Inferred,
                 title: Some("Summary".to_string()),
                 body_text: Some("summary text".to_string()),
                 confidence_score: Some(0.9),
+                scope_id: "artifact-1".to_string(),
+                scope_type: crate::storage::ScopeType::Artifact,
+                candidate_key: None,
+                classifications: Vec::new(),
+                created_at: None,
+                valid_from: None,
+                valid_to: None,
             }],
             imported_note_metadata: crate::storage::ImportedNoteMetadata::default(),
             inbound_note_links: Vec::new(),
@@ -246,6 +270,7 @@ mod tests {
                 started_at: None,
                 ended_at: None,
             },
+            segment_count: 1,
             segments: vec![ArtifactDetailSegment {
                 segment_id: "seg-1".to_string(),
                 participant_id: None,
@@ -279,6 +304,7 @@ mod tests {
                 started_at: None,
                 ended_at: None,
             },
+            segment_count: 3,
             segments: vec![
                 ArtifactDetailSegment {
                     segment_id: "seg-1".to_string(),
@@ -343,6 +369,7 @@ mod tests {
                 started_at: Some("2025-03-14T10:22:00Z".to_string()),
                 ended_at: Some("2025-03-14T10:45:00Z".to_string()),
             },
+            segment_count: 2,
             segments: vec![
                 ArtifactDetailSegment {
                     segment_id: "seg-1".to_string(),

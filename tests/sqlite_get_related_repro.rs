@@ -117,7 +117,7 @@ fn seed_corpus(conn: &Connection, n_objects: usize, n_links: usize) -> String {
         }
         tx.execute(
             "INSERT INTO oa_archive_link (archive_link_id, source_object_id, target_object_id, link_type, confidence_score, rationale, origin_kind)
-             VALUES (?1, ?2, ?3, 'same_topic', 0.8, 'r', 'agent_contributed')",
+             VALUES (?1, ?2, ?3, 'related_to', 0.8, 'r', 'agent_contributed')",
             params![format!("al-{i}"), source, format!("d-{target_idx}")],
         )
         .unwrap();
@@ -140,7 +140,9 @@ fn get_related_objects_completes_under_time_budget() {
     let store = SqliteRetrievalReadStore::new(db.config.clone());
 
     let start = Instant::now();
-    let result = store.get_related_objects(&source, 20).expect("get_related");
+    let result = store
+        .get_related_objects(&source, false, 20)
+        .expect("get_related");
     let elapsed = start.elapsed();
 
     eprintln!(
@@ -167,7 +169,7 @@ fn get_related_objects_for_unknown_id_returns_empty_quickly() {
 
     let start = Instant::now();
     let result = store
-        .get_related_objects("does-not-exist", 20)
+        .get_related_objects("does-not-exist", false, 20)
         .expect("get_related");
     let elapsed = start.elapsed();
 
@@ -260,7 +262,7 @@ fn get_related_objects_for_object_with_null_candidate_key_terminates() {
     let store = SqliteRetrievalReadStore::new(db.config.clone());
     let start = Instant::now();
     let result = store
-        .get_related_objects("null-key", 20)
+        .get_related_objects("null-key", false, 20)
         .expect("get_related");
     let elapsed = start.elapsed();
     eprintln!(

@@ -58,6 +58,7 @@ const TABLE_COPIES: &[TableCopy] = &[
             "enrichment_status",
             "source_conversation_key",
             "source_conversation_hash",
+            "session_key",
             "title",
             "created_at_source",
             "captured_at",
@@ -161,7 +162,20 @@ const TABLE_COPIES: &[TableCopy] = &[
             "title",
             "body_text",
             "object_json",
-            "supersedes_derived_object_id",
+            "valid_from",
+            "valid_to",
+            "created_at",
+        ],
+    ),
+    TableCopy::new(
+        "oa_object_support",
+        &[
+            "support_id",
+            "derived_object_id",
+            "artifact_id",
+            "derivation_run_id",
+            "segment_id",
+            "origin_kind",
             "created_at",
         ],
     ),
@@ -172,10 +186,25 @@ const TABLE_COPIES: &[TableCopy] = &[
             "source_object_id",
             "target_object_id",
             "link_type",
+            "predicate",
             "confidence_score",
             "rationale",
             "origin_kind",
             "contributed_by",
+            "valid_from",
+            "valid_to",
+            "invalidated_at",
+            "created_at",
+        ],
+    ),
+    TableCopy::new(
+        "oa_link_support",
+        &[
+            "link_support_id",
+            "archive_link_id",
+            "artifact_id",
+            "derivation_run_id",
+            "origin_kind",
             "created_at",
         ],
     ),
@@ -313,17 +342,15 @@ const TABLE_COPIES: &[TableCopy] = &[
         ],
     ),
     TableCopy::new(
-        "oa_context_pack_cache",
+        "oa_object_support",
         &[
-            "context_pack_id",
+            "support_id",
+            "derived_object_id",
             "artifact_id",
-            "pack_type",
-            "pack_status",
-            "request_hash",
-            "pack_json",
             "derivation_run_id",
+            "segment_id",
+            "origin_kind",
             "created_at",
-            "expires_at",
         ],
     ),
 ];
@@ -370,13 +397,26 @@ fn main() -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    if args.recreate && args.sqlite_path.exists() {
-        fs::remove_file(&args.sqlite_path)
-            .with_context(|| format!("failed to remove {}", args.sqlite_path.display()))?;
-    }
+    let staging_path = if args.recreate {
+        let file_name = args
+            .sqlite_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("snapshot.db");
+        let temp_path = args
+            .sqlite_path
+            .with_file_name(format!(".{file_name}.staging-{}", std::process::id()));
+        if temp_path.exists() {
+            fs::remove_file(&temp_path)
+                .with_context(|| format!("failed to remove {}", temp_path.display()))?;
+        }
+        temp_path
+    } else {
+        args.sqlite_path.clone()
+    };
 
     let sqlite_config = SqliteConfig {
-        path: args.sqlite_path.clone(),
+        path: staging_path.clone(),
         busy_timeout: Duration::from_secs(30),
     };
     migrations::sqlite::migrate(&sqlite_config).context("failed to migrate SQLite target")?;
@@ -392,6 +432,22 @@ fn main() -> Result<()> {
         let copied = copy_table(&mut pg, &mut sqlite, table)
             .with_context(|| format!("failed to copy {}", table.table))?;
         println!("copied {:>6} rows into {}", copied, table.table);
+    }
+    drop(sqlite);
+    if args.recreate {
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", staging_path.display()));
+            let _ = fs::remove_file(sidecar);
+            let dst_sidecar = PathBuf::from(format!("{}{suffix}", args.sqlite_path.display()));
+            let _ = fs::remove_file(dst_sidecar);
+        }
+        fs::rename(&staging_path, &args.sqlite_path).with_context(|| {
+            format!(
+                "failed to publish snapshot {} -> {}",
+                staging_path.display(),
+                args.sqlite_path.display()
+            )
+        })?;
     }
 
     recreate_qdrant_collection(&args.qdrant_url, &args.qdrant_collection)
@@ -513,6 +569,7 @@ fn copy_embeddings_to_qdrant(pg: &mut Client, qdrant_store: &QdrantVectorStore) 
         .query(
             "SELECT derived_object_id,
                     artifact_id,
+                    scope_type,
                     derived_object_type,
                     embedding_provider,
                     embedding_model,
@@ -527,15 +584,19 @@ fn copy_embeddings_to_qdrant(pg: &mut Client, qdrant_store: &QdrantVectorStore) 
     let mut copied = 0usize;
     let mut batch = Vec::with_capacity(64);
     for row in rows {
+        let artifact_id: Option<String> = row.get(1);
+        let scope_type = open_archive::storage::ScopeType::parse(&row.get::<_, String>(2))
+            .ok_or_else(|| anyhow!("invalid scope_type in embedding snapshot"))?;
         batch.push(NewDerivedObjectEmbedding {
             derived_object_id: row.get(0),
-            artifact_id: row.get(1),
-            derived_object_type: DerivedObjectType::parse(&row.get::<_, String>(2))
+            artifact_id,
+            scope_type,
+            derived_object_type: DerivedObjectType::parse(&row.get::<_, String>(3))
                 .ok_or_else(|| anyhow!("invalid derived_object_type in embedding snapshot"))?,
-            provider_name: row.get(3),
-            model_name: row.get(4),
-            content_text_hash: row.get(5),
-            embedding: parse_pgvector_text(&row.get::<_, String>(6))
+            provider_name: row.get(4),
+            model_name: row.get(5),
+            content_text_hash: row.get(6),
+            embedding: parse_pgvector_text(&row.get::<_, String>(7))
                 .context("failed to parse pgvector embedding text")?,
         });
         if batch.len() >= 64 {

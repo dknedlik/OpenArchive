@@ -4,8 +4,8 @@ use std::sync::Arc;
 use crate::error::StorageResult;
 use crate::storage::retrieval_read_store::{
     CrossArtifactReadStore, DerivedObjectLookupStore, DerivedObjectSearchResult,
-    DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, RelatedDerivedObject,
-    RelatedDerivedObjectEmbeddingMatch, VectorSearchHit, VectorSearchStore,
+    DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, VectorSearchHit,
+    VectorSearchStore,
 };
 use crate::storage::types::DerivedObjectType;
 
@@ -54,45 +54,57 @@ impl DerivedObjectSearchStore for CompositeDerivedObjectSearchStore {
             query_embedding,
             expanded_vector_limit(limit),
         )?;
-        let hydrated = self.lookup_store.load_active_objects_by_ids(
-            &hits
-                .iter()
-                .map(|hit| hit.derived_object_id.clone())
-                .collect::<Vec<_>>(),
-        )?;
+        let ids = hits
+            .iter()
+            .map(|hit| hit.derived_object_id.clone())
+            .collect::<Vec<_>>();
+        let hydrated = if let Some(artifact_id) = filters.artifact_id.as_deref() {
+            self.lookup_store
+                .load_active_objects_by_ids_for_artifact(&ids, artifact_id)?
+        } else {
+            self.lookup_store.load_active_objects_by_ids(&ids)?
+        };
         Ok(hydrate_vector_results(hits, hydrated, filters, limit))
     }
 
     fn get_related_objects(
         &self,
         derived_object_id: &str,
+        include_inactive: bool,
         limit: usize,
     ) -> StorageResult<Vec<GraphRelatedEntry>> {
         self.lexical_store
-            .get_related_objects(derived_object_id, limit)
+            .get_related_objects(derived_object_id, include_inactive, limit)
     }
 }
 
 impl CrossArtifactReadStore for CompositeDerivedObjectSearchStore {
     fn find_related_by_candidate_keys(
         &self,
-        artifact_id: &str,
+        exclude_artifact_id: Option<&str>,
+        exclude_object_id: Option<&str>,
         candidate_keys: &[String],
         limit: usize,
-    ) -> StorageResult<Vec<RelatedDerivedObject>> {
-        self.cross_artifact_store
-            .find_related_by_candidate_keys(artifact_id, candidate_keys, limit)
+    ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
+        self.cross_artifact_store.find_related_by_candidate_keys(
+            exclude_artifact_id,
+            exclude_object_id,
+            candidate_keys,
+            limit,
+        )
     }
 
     fn find_related_by_embedding(
         &self,
-        artifact_id: &str,
+        exclude_artifact_id: Option<&str>,
+        exclude_object_id: Option<&str>,
         derived_object_type: DerivedObjectType,
         query_embedding: &[f32],
         limit: usize,
-    ) -> StorageResult<Vec<RelatedDerivedObjectEmbeddingMatch>> {
+    ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
         let hits = self.vector_store.find_related_by_embedding(
-            artifact_id,
+            exclude_artifact_id,
+            exclude_object_id,
             derived_object_type,
             query_embedding,
             expanded_vector_limit(limit),
@@ -106,7 +118,8 @@ impl CrossArtifactReadStore for CompositeDerivedObjectSearchStore {
         Ok(hydrate_related_results(
             hits,
             hydrated,
-            artifact_id,
+            exclude_artifact_id,
+            exclude_object_id,
             derived_object_type,
             limit,
         ))
@@ -132,6 +145,7 @@ fn hydrate_vector_results(
         if !matches_object_filters(&result, filters) {
             continue;
         }
+        result.similarity_score = Some(hit.score);
         result.score = Some(hit.score);
         results.push(result);
         if results.len() >= limit {
@@ -144,10 +158,11 @@ fn hydrate_vector_results(
 fn hydrate_related_results(
     hits: Vec<VectorSearchHit>,
     hydrated: Vec<DerivedObjectSearchResult>,
-    artifact_id: &str,
+    exclude_artifact_id: Option<&str>,
+    exclude_object_id: Option<&str>,
     derived_object_type: DerivedObjectType,
     limit: usize,
-) -> Vec<RelatedDerivedObjectEmbeddingMatch> {
+) -> Vec<DerivedObjectSearchResult> {
     let mut hydrated_by_id = hydrated
         .into_iter()
         .map(|result| (result.derived_object_id.clone(), result))
@@ -155,22 +170,24 @@ fn hydrate_related_results(
 
     let mut results = Vec::new();
     for hit in hits {
-        let Some(result) = hydrated_by_id.remove(&hit.derived_object_id) else {
+        let Some(mut result) = hydrated_by_id.remove(&hit.derived_object_id) else {
             continue;
         };
-        if result.artifact_id == artifact_id || result.derived_object_type != derived_object_type {
+        if result.derived_object_type != derived_object_type {
             continue;
         }
-        results.push(RelatedDerivedObjectEmbeddingMatch {
-            derived_object_id: result.derived_object_id,
-            artifact_id: result.artifact_id,
-            derived_object_type: result.derived_object_type,
-            title: result.title,
-            body_text: result.body_text,
-            candidate_key: result.candidate_key,
-            confidence_score: result.confidence_score,
-            similarity_score: hit.score,
-        });
+        if let Some(excluded) = exclude_artifact_id {
+            if result.artifact_id.as_deref() == Some(excluded) {
+                continue;
+            }
+        }
+        if let Some(excluded) = exclude_object_id {
+            if result.derived_object_id == excluded {
+                continue;
+            }
+        }
+        result.similarity_score = Some(hit.score);
+        results.push(result);
         if results.len() >= limit {
             break;
         }
@@ -187,11 +204,8 @@ fn matches_object_filters(
             return false;
         }
     }
-    if let Some(artifact_id) = filters.artifact_id.as_deref() {
-        if result.artifact_id != artifact_id {
-            return false;
-        }
-    }
+    // Note: `filters.artifact_id` is enforced relationally (including
+    // `oa_object_support` for global entities) by `load_active_objects_by_ids_for_artifact`.
     if let Some(candidate_key) = filters.candidate_key.as_deref() {
         if result.candidate_key.as_deref() != Some(candidate_key) {
             return false;

@@ -46,6 +46,8 @@ pub struct ServiceBundle {
     pub state_store: Arc<dyn EnrichmentStateStore>,
     pub derived_store: Arc<dyn crate::storage::DerivedMetadataWriteStore>,
     pub cross_artifact_store: Option<Arc<dyn crate::storage::CrossArtifactReadStore + Send + Sync>>,
+    pub lookup_store: Option<Arc<dyn crate::storage::DerivedObjectLookupStore + Send + Sync>>,
+    pub writeback_store: Option<Arc<dyn crate::storage::WritebackStore + Send + Sync>>,
     pub object_search_store:
         Option<Arc<dyn crate::storage::DerivedObjectSearchStore + Send + Sync>>,
     pub processor_factory: Arc<dyn ArtifactProcessorFactory>,
@@ -186,9 +188,6 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 dyn crate::storage::ArtifactDetailReadStore + Send + Sync,
             > = retrieval_impl.clone();
             let processor_factory = build_processor_factory(&config.inference)?;
-            let context_pack_store: Arc<
-                dyn crate::storage::ArtifactContextPackReadStore + Send + Sync,
-            > = retrieval_impl.clone();
             let postgres_cross_artifact_store: Arc<
                 dyn crate::storage::CrossArtifactReadStore + Send + Sync,
             > = retrieval_impl.clone();
@@ -223,26 +222,30 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                         )?);
                         let composite_impl = Arc::new(CompositeDerivedObjectSearchStore::new(
                             postgres_object_search_store,
-                            lookup_store,
+                            lookup_store.clone(),
                             postgres_cross_artifact_store,
                             qdrant_impl.clone(),
                         ));
                         (composite_impl.clone(), composite_impl, Some(qdrant_impl))
                     }
                 };
+            let writeback_options = crate::storage::WritebackOptions {
+                enqueue_embed: embedding_provider.is_some() && embedding_store.is_some(),
+                enqueue_reconcile: true,
+            };
             let app = Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
                 import_store: Arc::clone(&import_store),
                 read_store: Arc::clone(&read_store),
                 retrieval_store,
                 search_read_store: Some(search_read_store),
                 artifact_detail_store: Some(artifact_detail_store),
-                context_pack_store: Some(context_pack_store),
                 cross_artifact_store: Some(cross_artifact_store.clone()),
                 object_search_store: Some(object_search_store.clone()),
                 review_store: Some(review_store),
                 object_search_embedding_provider: embedding_provider.clone(),
                 object_store: Arc::clone(&object_store),
-                writeback_store: Some(writeback_store),
+                writeback_store: Some(writeback_store.clone()),
+                writeback_options,
             }));
             Ok(ServiceBundle {
                 app,
@@ -251,6 +254,8 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 state_store: Arc::new(PostgresDerivedMetadataStore::new(pg_config.clone())),
                 derived_store: Arc::new(PostgresDerivedMetadataStore::new(pg_config.clone())),
                 cross_artifact_store: Some(cross_artifact_store),
+                lookup_store: Some(lookup_store),
+                writeback_store: Some(writeback_store),
                 object_search_store: Some(object_search_store),
                 processor_factory,
                 embedding_store,
@@ -278,9 +283,6 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 retrieval_impl.clone();
             let artifact_detail_store: Arc<
                 dyn crate::storage::ArtifactDetailReadStore + Send + Sync,
-            > = retrieval_impl.clone();
-            let context_pack_store: Arc<
-                dyn crate::storage::ArtifactContextPackReadStore + Send + Sync,
             > = retrieval_impl.clone();
             let sqlite_cross_artifact_store: Arc<
                 dyn crate::storage::CrossArtifactReadStore + Send + Sync,
@@ -311,13 +313,17 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                         )?);
                         let composite_impl = Arc::new(CompositeDerivedObjectSearchStore::new(
                             sqlite_object_search_store,
-                            lookup_store,
+                            lookup_store.clone(),
                             sqlite_cross_artifact_store,
                             qdrant_impl.clone(),
                         ));
                         (composite_impl.clone(), composite_impl, Some(qdrant_impl))
                     }
                 };
+            let writeback_options = crate::storage::WritebackOptions {
+                enqueue_embed: embedding_provider.is_some() && embedding_store.is_some(),
+                enqueue_reconcile: true,
+            };
 
             let app = Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
                 import_store: Arc::clone(&import_store),
@@ -325,13 +331,13 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 retrieval_store,
                 search_read_store: Some(search_read_store),
                 artifact_detail_store: Some(artifact_detail_store),
-                context_pack_store: Some(context_pack_store),
                 cross_artifact_store: Some(cross_artifact_store.clone()),
                 object_search_store: Some(object_search_store.clone()),
                 review_store: Some(review_store),
                 object_search_embedding_provider: embedding_provider.clone(),
                 object_store: Arc::clone(&object_store),
-                writeback_store: Some(writeback_store),
+                writeback_store: Some(writeback_store.clone()),
+                writeback_options,
             }));
 
             Ok(ServiceBundle {
@@ -341,6 +347,8 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 state_store: Arc::new(SqliteDerivedMetadataStore::new(sqlite_config.clone())),
                 derived_store: Arc::new(SqliteDerivedMetadataStore::new(sqlite_config.clone())),
                 cross_artifact_store: Some(cross_artifact_store),
+                lookup_store: Some(lookup_store),
+                writeback_store: Some(writeback_store),
                 object_search_store: Some(object_search_store),
                 processor_factory,
                 embedding_store,
@@ -371,13 +379,13 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 retrieval_store,
                 search_read_store: None,
                 artifact_detail_store: None,
-                context_pack_store: None,
                 cross_artifact_store: None,
                 object_search_store: None,
                 review_store: None,
                 object_search_embedding_provider: None,
                 object_store: Arc::clone(&object_store),
                 writeback_store: None,
+                writeback_options: crate::storage::WritebackOptions::default(),
             }));
             Ok(ServiceBundle {
                 app,
@@ -386,6 +394,8 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 state_store: Arc::new(OracleDerivedMetadataStore::new(db_config.clone())),
                 derived_store: Arc::new(OracleDerivedMetadataStore::new(db_config.clone())),
                 cross_artifact_store: None,
+                lookup_store: None,
+                writeback_store: None,
                 object_search_store: None,
                 processor_factory,
                 embedding_store: None,

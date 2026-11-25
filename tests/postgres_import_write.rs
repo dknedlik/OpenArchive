@@ -383,7 +383,7 @@ fn test_write_import_persists_forward_resolved_obsidian_links() {
                 },
                 job: NewEnrichmentJob {
                     job_id: source_job_id,
-                    artifact_id: source_artifact_id.clone(),
+                    artifact_id: Some(source_artifact_id.clone()),
                     job_type: JobType::ArtifactExtract,
                     enrichment_tier: open_archive::storage::EnrichmentTier::Default,
                     spawned_by_job_id: None,
@@ -440,7 +440,7 @@ fn test_write_import_persists_forward_resolved_obsidian_links() {
                 imported_note_metadata: Default::default(),
                 job: NewEnrichmentJob {
                     job_id: target_job_id,
-                    artifact_id: target_artifact_id.clone(),
+                    artifact_id: Some(target_artifact_id.clone()),
                     job_type: JobType::ArtifactExtract,
                     enrichment_tier: open_archive::storage::EnrichmentTier::Default,
                     spawned_by_job_id: None,

@@ -84,7 +84,11 @@ fn main() -> Result<()> {
                 .ok_or_else(|| anyhow!("artifact {} not found", artifact_id))?;
             inputs.push(ArtifactProcessorInput {
                 artifact_id: loaded.artifact.artifact_id.clone(),
-                import_id: loaded.artifact.import_id.clone(),
+                import_id: loaded
+                    .artifact
+                    .import_id
+                    .clone()
+                    .unwrap_or_else(|| "mcp_live".to_string()),
                 artifact_class: loaded.artifact.artifact_class,
                 source_type: loaded.artifact.source_type,
                 title: loaded.artifact.title.clone(),

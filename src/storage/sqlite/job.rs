@@ -76,6 +76,19 @@ pub(super) fn recompute_artifact_enrichment_status_sqlite(
     connection: &rusqlite::Connection,
     artifact_id: &str,
 ) -> StorageResult<EnrichmentStatus> {
+    let source_type: Option<String> = connection
+        .query_row(
+            "SELECT source_type FROM oa_artifact WHERE artifact_id = ?1",
+            [artifact_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StorageError::InvalidDerivationWrite {
+            detail: format!("failed to inspect source_type for {artifact_id}: {source}"),
+        })?;
+    if source_type.as_deref() == Some("mcp_live") {
+        return Ok(EnrichmentStatus::Completed);
+    }
     let snapshot = connection
         .query_row(
             "SELECT
@@ -114,6 +127,38 @@ pub(super) fn recompute_artifact_enrichment_status_sqlite(
             detail: format!("failed to update enrichment status for {artifact_id}: {source}"),
         })?;
     Ok(next_status)
+}
+
+pub(super) fn insert_job_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    job: &crate::storage::types::NewEnrichmentJob,
+) -> StorageResult<()> {
+    tx.execute(
+        "INSERT INTO oa_enrichment_job
+         (job_id, artifact_id, job_type, enrichment_tier, spawned_by_job_id, job_status,
+          max_attempts, priority_no, required_capabilities, payload_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            job.job_id,
+            job.artifact_id,
+            job.job_type.as_str(),
+            job.enrichment_tier.as_str(),
+            job.spawned_by_job_id,
+            job.job_status.as_str(),
+            job.max_attempts,
+            job.priority_no,
+            serde_json::to_string(&job.required_capabilities)
+                .expect("required capabilities serializable"),
+            job.payload_json
+        ],
+    )
+    .map_err(|source| StorageError::InvalidDerivationWrite {
+        detail: format!("failed to insert enrichment job {}: {source}", job.job_id),
+    })?;
+    if let Some(artifact_id) = job.artifact_id.as_deref() {
+        recompute_artifact_enrichment_status_sqlite(tx, artifact_id)?;
+    }
+    Ok(())
 }
 
 pub(super) fn load_claimed_job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimedJob> {
@@ -162,7 +207,9 @@ pub(super) fn claim_job_with_sql(
     .map_err(|source| StorageError::InvalidDerivationWrite {
         detail: format!("failed to update claimed job {}: {source}", job.job_id),
     })?;
-    recompute_artifact_enrichment_status_sqlite(tx, &job.artifact_id)?;
+    if let Some(artifact_id) = job.artifact_id.as_deref() {
+        recompute_artifact_enrichment_status_sqlite(tx, artifact_id)?;
+    }
 
     Ok(Some(ClaimedJob {
         attempt_count: job.attempt_count + 1,
@@ -177,27 +224,7 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|source| db_err(&self.config, source))?;
         for job in jobs {
-            tx.execute(
-                "INSERT INTO oa_enrichment_job
-                 (job_id, artifact_id, job_type, enrichment_tier, spawned_by_job_id, job_status,
-                  max_attempts, priority_no, required_capabilities, payload_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    job.job_id,
-                    job.artifact_id,
-                    job.job_type.as_str(),
-                    job.enrichment_tier.as_str(),
-                    job.spawned_by_job_id,
-                    job.job_status.as_str(),
-                    job.max_attempts,
-                    job.priority_no,
-                    serde_json::to_string(&job.required_capabilities)
-                        .expect("required capabilities serializable"),
-                    job.payload_json
-                ],
-            )
-            .map_err(|source| db_err(&self.config, source))?;
-            recompute_artifact_enrichment_status_sqlite(&tx, &job.artifact_id)?;
+            insert_job_in_tx(&tx, job)?;
         }
         tx.commit().map_err(|source| db_err(&self.config, source))?;
         Ok(())
@@ -329,7 +356,7 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|source| db_err(&self.config, source))?;
-        let artifact_id: String = tx
+        let artifact_id: Option<String> = tx
             .query_row(
                 "SELECT artifact_id
                  FROM oa_enrichment_job
@@ -353,7 +380,9 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
             params![job_id, worker_id],
         )
         .map_err(|source| db_err(&self.config, source))?;
-        recompute_artifact_enrichment_status_sqlite(&tx, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status_sqlite(&tx, artifact_id)?;
+        }
         tx.commit().map_err(|source| db_err(&self.config, source))?;
         Ok(())
     }
@@ -363,7 +392,7 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|source| db_err(&self.config, source))?;
-        let artifact_id: String = tx
+        let artifact_id: Option<String> = tx
             .query_row(
                 "SELECT artifact_id
                  FROM oa_enrichment_job
@@ -387,7 +416,9 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
             params![job_id, worker_id, error_message],
         )
         .map_err(|source| db_err(&self.config, source))?;
-        recompute_artifact_enrichment_status_sqlite(&tx, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status_sqlite(&tx, artifact_id)?;
+        }
         tx.commit().map_err(|source| db_err(&self.config, source))?;
         Ok(())
     }
@@ -411,7 +442,7 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
                 params![job_id, worker_id],
                 |row| {
                     Ok((
-                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(0)?,
                         row.get::<_, i32>(1)?,
                         row.get::<_, i32>(2)?,
                     ))
@@ -455,7 +486,9 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
             .map_err(|source| db_err(&self.config, source))?;
             RetryOutcome::Retried
         };
-        recompute_artifact_enrichment_status_sqlite(&tx, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status_sqlite(&tx, artifact_id)?;
+        }
         tx.commit().map_err(|source| db_err(&self.config, source))?;
         Ok(outcome)
     }
@@ -471,7 +504,7 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|source| db_err(&self.config, source))?;
-        let artifact_id: String = tx
+        let artifact_id: Option<String> = tx
             .query_row(
                 "SELECT artifact_id
                  FROM oa_enrichment_job
@@ -501,7 +534,9 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
             ],
         )
         .map_err(|source| db_err(&self.config, source))?;
-        recompute_artifact_enrichment_status_sqlite(&tx, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status_sqlite(&tx, artifact_id)?;
+        }
         tx.commit().map_err(|source| db_err(&self.config, source))?;
         Ok(())
     }
@@ -715,7 +750,8 @@ impl EnrichmentJobLifecycleStore for SqliteEnrichmentJobStore {
                      JOIN oa_enrichment_batch b ON b.provider_batch_id = bj.provider_batch_id
                      WHERE b.stage_name = ?1
                        AND b.batch_status <> 'running'
-                       AND j.job_status = 'running'",
+                       AND j.job_status = 'running'
+                       AND j.artifact_id IS NOT NULL",
                 )
                 .map_err(|source| db_err(&self.config, source))?;
             let artifact_ids = artifact_stmt

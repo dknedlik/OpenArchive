@@ -37,7 +37,7 @@ pub fn insert_job(conn: &Connection, j: &NewEnrichmentJob) -> StorageResult<()> 
     )
     .map_err(|source| StorageError::InsertJob {
         job_id: j.job_id.clone(),
-        artifact_id: j.artifact_id.clone(),
+        artifact_id: j.artifact_id.clone().unwrap_or_default(),
         source: Box::new(source),
     })?;
     Ok(())
@@ -92,7 +92,7 @@ pub fn claim_next_job(conn: &Connection, worker_id: &str) -> StorageResult<Optio
     ) = row
         .get_as::<(
             String,
-            String,
+            Option<String>,
             String,
             String,
             Option<String>,
@@ -137,7 +137,9 @@ pub fn claim_next_job(conn: &Connection, worker_id: &str) -> StorageResult<Optio
         source: Box::new(source),
     })?;
 
-    recompute_artifact_enrichment_status(conn, &artifact_id)?;
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(conn, artifact_id)?;
+    }
     conn.commit().map_err(|source| StorageError::Commit {
         operation: "claim enrichment job",
         source: Box::new(source),
@@ -213,7 +215,7 @@ pub fn claim_matching_jobs(
         ) = row
             .get_as::<(
                 String,
-                String,
+                Option<String>,
                 String,
                 String,
                 Option<String>,
@@ -257,7 +259,9 @@ pub fn claim_matching_jobs(
             source: Box::new(source),
         })?;
 
-        recompute_artifact_enrichment_status(conn, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status(conn, artifact_id)?;
+        }
         claimed.push(ClaimedJob {
             job_id,
             artifact_id,
@@ -346,7 +350,7 @@ pub fn claim_jobs_by_type(
         ) = row
             .get_as::<(
                 String,
-                String,
+                Option<String>,
                 String,
                 String,
                 Option<String>,
@@ -390,7 +394,9 @@ pub fn claim_jobs_by_type(
             source: Box::new(source),
         })?;
 
-        recompute_artifact_enrichment_status(conn, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status(conn, artifact_id)?;
+        }
         claimed.push(ClaimedJob {
             job_id,
             artifact_id,
@@ -415,8 +421,8 @@ pub fn claim_jobs_by_type(
 /// Mark a running job as successfully completed.
 pub fn complete_job(conn: &Connection, worker_id: &str, job_id: &str) -> StorageResult<()> {
     lock_owned_running_job(conn, worker_id, job_id)?;
-    let artifact_id: String = conn
-        .query_row_as::<(String,)>(
+    let artifact_id: Option<String> = conn
+        .query_row_as::<(Option<String>,)>(
             "SELECT artifact_id FROM oa_enrichment_job WHERE job_id = :1",
             &[&job_id],
         )
@@ -441,7 +447,9 @@ pub fn complete_job(conn: &Connection, worker_id: &str, job_id: &str) -> Storage
         source: Box::new(source),
     })?;
 
-    recompute_artifact_enrichment_status(conn, &artifact_id)?;
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(conn, artifact_id)?;
+    }
     conn.commit().map_err(|source| StorageError::Commit {
         operation: "complete enrichment job",
         source: Box::new(source),
@@ -458,8 +466,8 @@ pub fn fail_job(
     error_message: &str,
 ) -> StorageResult<()> {
     lock_owned_running_job(conn, worker_id, job_id)?;
-    let artifact_id: String = conn
-        .query_row_as::<(String,)>(
+    let artifact_id: Option<String> = conn
+        .query_row_as::<(Option<String>,)>(
             "SELECT artifact_id FROM oa_enrichment_job WHERE job_id = :1",
             &[&job_id],
         )
@@ -484,7 +492,9 @@ pub fn fail_job(
         source: Box::new(source),
     })?;
 
-    recompute_artifact_enrichment_status(conn, &artifact_id)?;
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(conn, artifact_id)?;
+    }
     conn.commit().map_err(|source| StorageError::Commit {
         operation: "fail enrichment job",
         source: Box::new(source),
@@ -516,8 +526,8 @@ pub fn mark_job_retryable(
             job_id: job_id.to_string(),
             source: Box::new(source),
         })?;
-    let artifact_id: String = conn
-        .query_row_as::<(String,)>(
+    let artifact_id: Option<String> = conn
+        .query_row_as::<(Option<String>,)>(
             "SELECT artifact_id FROM oa_enrichment_job WHERE job_id = :1",
             &[&job_id],
         )
@@ -544,7 +554,9 @@ pub fn mark_job_retryable(
             source: Box::new(source),
         })?;
 
-        recompute_artifact_enrichment_status(conn, &artifact_id)?;
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            recompute_artifact_enrichment_status(conn, artifact_id)?;
+        }
         conn.commit().map_err(|source| StorageError::Commit {
             operation: "fail exhausted enrichment job",
             source: Box::new(source),
@@ -576,7 +588,9 @@ pub fn mark_job_retryable(
         source: Box::new(source),
     })?;
 
-    recompute_artifact_enrichment_status(conn, &artifact_id)?;
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(conn, artifact_id)?;
+    }
     conn.commit().map_err(|source| StorageError::Commit {
         operation: "mark enrichment job retryable",
         source: Box::new(source),
@@ -593,8 +607,8 @@ pub fn reschedule_running_job(
     retry_after_seconds: i64,
 ) -> StorageResult<()> {
     lock_owned_running_job(conn, worker_id, job_id)?;
-    let artifact_id: String = conn
-        .query_row_as::<(String,)>(
+    let artifact_id: Option<String> = conn
+        .query_row_as::<(Option<String>,)>(
             "SELECT artifact_id FROM oa_enrichment_job WHERE job_id = :1",
             &[&job_id],
         )
@@ -626,7 +640,9 @@ pub fn reschedule_running_job(
         source: Box::new(source),
     })?;
 
-    recompute_artifact_enrichment_status(conn, &artifact_id)?;
+    if let Some(artifact_id) = artifact_id.as_deref() {
+        recompute_artifact_enrichment_status(conn, artifact_id)?;
+    }
     conn.commit().map_err(|source| StorageError::Commit {
         operation: "reschedule enrichment job",
         source: Box::new(source),

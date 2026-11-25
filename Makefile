@@ -68,6 +68,8 @@ verify:
 	cargo fmt --all -- --check
 	cargo clippy --all-targets -- -D warnings
 	cargo test --lib
+	cargo test --bin open_archive
+	cargo test --test enrichment_worker --test sqlite_fts5_search --test sqlite_get_related_repro --test sqlite_v2_data_model_contracts
 
 install-qdrant:
 	./scripts/install_qdrant.sh
@@ -77,6 +79,8 @@ test-postgres-integration:
 	OA_POSTGRES_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test postgres_enrichment_job -- --ignored
 	OA_POSTGRES_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test postgres_enrichment_execution -- --ignored
 	OA_POSTGRES_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test postgres_derived_metadata -- --ignored
+	OA_POSTGRES_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test postgres_retrieval_read_models -- --ignored
+	OA_POSTGRES_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test postgres_writeback -- --ignored
 
 test-oracle-integration:
 	OA_ORACLE_INTEGRATION_TESTS=1 OA_ALLOW_SCHEMA_RESET=1 cargo test --test oracle_import_write -- --ignored

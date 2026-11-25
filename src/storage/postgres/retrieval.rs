@@ -3,14 +3,14 @@ use postgres::Client;
 use crate::error::{StorageError, StorageResult};
 use crate::storage::postgres::{artifact_link, embedding::vector_literal, imported_note};
 use crate::storage::retrieval_read_store::{
-    ArchiveSearchCandidate, ArtifactContextDerivedObject, ArtifactContextPackMaterial,
-    ArtifactDetailDerivedObject, ArtifactDetailRecord, ArtifactDetailSegment, ArtifactDetailView,
-    DerivedObjectSearchResult, GraphRelatedEntry, ObjectSearchFilters, RelatedDerivedObject,
-    RelatedDerivedObjectEmbeddingMatch, SearchCandidateKind, SearchFilters,
+    ArchiveSearchCandidate, ArtifactDetailDerivedObject, ArtifactDetailRecord,
+    ArtifactDetailSegment, ArtifactDetailView, DerivedObjectSearchResult, GraphRelatedEntry,
+    ObjectSearchFilters, SearchCandidateKind, SearchFilters,
 };
 use crate::storage::types::{
-    DerivedObjectType, EnrichmentStatus, RetrievalIntent, RetrievedContextItem, ScopeType,
-    SourceType,
+    ArchiveLinkType, ClassificationTag, DerivedObjectType, EnrichmentStatus, LinkDirection,
+    ObjectStatus, OriginKind, RetrievalIntent, RetrievedContextItem, ScopeType, SourceType,
+    SummaryObjectJson,
 };
 use crate::ParticipantRole;
 
@@ -278,29 +278,53 @@ pub fn search_candidates(
         ));
     }
 
-    // Derived object branch (always included)
+    // Derived object branch (always included, LEFT JOIN oa_artifact so global objects survive)
     {
         let mut derived_extra = String::new();
         if let Some(idx) = object_type_param {
             derived_extra.push_str(&format!(" AND d.derived_object_type = ${idx}"));
         }
+        let mut direct_art_filters = Vec::new();
+        let mut support_art_filters = Vec::new();
         if let Some(idx) = source_type_param {
-            derived_extra.push_str(&format!(" AND a.source_type = ${idx}"));
+            direct_art_filters.push(format!("a.source_type = ${idx}"));
+            support_art_filters.push(format!("sa.source_type = ${idx}"));
         }
         if let Some(idx) = tag_param {
-            derived_extra.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM oa_artifact_note_tag a2 WHERE a2.artifact_id = a.artifact_id AND a2.normalized_tag = ${idx})"
+            direct_art_filters.push(format!(
+                "EXISTS (SELECT 1 FROM oa_artifact_note_tag a2 WHERE a2.artifact_id = a.artifact_id AND a2.normalized_tag = ${idx})"
+            ));
+            support_art_filters.push(format!(
+                "EXISTS (SELECT 1 FROM oa_artifact_note_tag a2 WHERE a2.artifact_id = sa.artifact_id AND a2.normalized_tag = ${idx})"
             ));
         }
         if let Some(idx) = alias_param {
-            derived_extra.push_str(&format!(
-                " AND EXISTS (SELECT 1 FROM oa_artifact_note_alias a3 WHERE a3.artifact_id = a.artifact_id AND a3.normalized_alias = ${idx})"
+            direct_art_filters.push(format!(
+                "EXISTS (SELECT 1 FROM oa_artifact_note_alias a3 WHERE a3.artifact_id = a.artifact_id AND a3.normalized_alias = ${idx})"
+            ));
+            support_art_filters.push(format!(
+                "EXISTS (SELECT 1 FROM oa_artifact_note_alias a3 WHERE a3.artifact_id = sa.artifact_id AND a3.normalized_alias = ${idx})"
             ));
         }
         if let Some(idx) = path_prefix_param {
+            direct_art_filters.push(format!(
+                "lower(coalesce(a.source_conversation_key, '')) LIKE (${idx} || '%')"
+            ));
+            support_art_filters.push(format!(
+                "lower(coalesce(sa.source_conversation_key, '')) LIKE (${idx} || '%')"
+            ));
+        }
+        if !direct_art_filters.is_empty() {
+            let direct_cond = direct_art_filters.join(" AND ");
+            let support_cond = support_art_filters.join(" AND ");
             derived_extra.push_str(&format!(
-                " AND lower(coalesce(a.source_conversation_key, '')) LIKE (${} || '%')",
-                idx
+                " AND ((d.artifact_id IS NOT NULL AND {direct_cond}) OR \
+                       (d.artifact_id IS NULL AND EXISTS ( \
+                           SELECT 1 FROM oa_object_support s \
+                           JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id \
+                           WHERE s.derived_object_id = d.derived_object_id \
+                             AND {support_cond} \
+                       )))"
             ));
         }
         union_branches.push(format!(
@@ -313,7 +337,7 @@ pub fn search_candidates(
                     to_char(a.started_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS started_at,
                     to_char(a.ended_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS ended_at
                FROM oa_derived_object d
-               JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+               LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
               WHERE d.object_status = 'active'
                 AND d.search_tsv @@ {tsquery}{derived_extra}"
         ));
@@ -367,7 +391,7 @@ pub fn search_candidates(
 
     let mut candidates = Vec::with_capacity(rows.len());
     for row in rows {
-        let artifact_id: String = row.get(0);
+        let artifact_id: Option<String> = row.get(0);
         let match_record_id: String = row.get(1);
         let match_kind_value: String = row.get(2);
         let snippet: String = row.get(4);
@@ -386,7 +410,7 @@ pub fn search_candidates(
                 SearchCandidateKind::DerivedObject {
                     derived_type: DerivedObjectType::parse(&derived_object_type).ok_or_else(
                         || StorageError::InvalidDerivedObjectType {
-                            artifact_id: artifact_id.clone(),
+                            artifact_id: artifact_id.clone().unwrap_or_default(),
                             value: derived_object_type,
                         },
                     )?,
@@ -437,10 +461,9 @@ pub fn retrieve_for_intents(
 
         let derived_type_filter = match intent.intent_type.as_str() {
             "memory_match" => "AND d.derived_object_type = 'memory'",
-            "relationship_lookup" => "AND d.derived_object_type = 'relationship'",
-            "topic_lookup" => "AND d.derived_object_type IN ('classification', 'summary')",
-            "contradiction_check" => "AND d.derived_object_type IN ('memory', 'relationship')",
-            "entity_lookup" => "AND d.derived_object_type IN ('entity', 'memory', 'relationship', 'classification', 'summary')",
+            "topic_lookup" => "AND d.derived_object_type = 'summary'",
+            "contradiction_check" => "AND d.derived_object_type = 'memory'",
+            "entity_lookup" => "AND d.derived_object_type = 'entity'",
             _ => "",
         };
         let rows = client
@@ -448,7 +471,7 @@ pub fn retrieve_for_intents(
                 &format!(
                     "SELECT d.derived_object_type,
                             d.derived_object_id,
-                            d.artifact_id,
+                            COALESCE(d.artifact_id, '') AS artifact_id,
                             d.title,
                             d.body_text,
                             ARRAY[]::text[] AS segment_ids,
@@ -456,7 +479,7 @@ pub fn retrieve_for_intents(
                             (to_tsvector('english', COALESCE(d.body_text, '')) @@ {tsquery}) AS body_hit,
                             ts_rank_cd(d.search_tsv, {tsquery}) AS rank_score
                      FROM oa_derived_object d
-                     WHERE d.artifact_id <> $1
+                     WHERE (d.artifact_id IS NULL OR d.artifact_id <> $1)
                        AND d.object_status = 'active'
                        {derived_type_filter}
                        AND d.search_tsv @@ {tsquery}
@@ -497,9 +520,19 @@ pub fn load_artifact_detail(
     client: &mut Client,
     connection_string: &str,
     artifact_id: &str,
+    include_segments: bool,
 ) -> StorageResult<Option<ArtifactDetailView>> {
     let Some(artifact) = load_artifact_record(client, connection_string, artifact_id)? else {
         return Ok(None);
+    };
+    let (segment_count, segments) = if include_segments {
+        let loaded = load_artifact_segments(client, connection_string, artifact_id)?;
+        (loaded.len(), loaded)
+    } else {
+        (
+            count_artifact_segments(client, connection_string, artifact_id)?,
+            Vec::new(),
+        )
     };
 
     Ok(Some(ArtifactDetailView {
@@ -515,7 +548,8 @@ pub fn load_artifact_detail(
             artifact_id,
         )?,
         artifact_links: artifact_link::load_artifact_links(client, connection_string, artifact_id)?,
-        segments: load_artifact_segments(client, connection_string, artifact_id)?,
+        segment_count,
+        segments,
         artifact,
         derived_objects: load_artifact_detail_derived_objects(
             client,
@@ -525,37 +559,19 @@ pub fn load_artifact_detail(
     }))
 }
 
-pub fn load_artifact_context_pack_material(
+fn count_artifact_segments(
     client: &mut Client,
     connection_string: &str,
     artifact_id: &str,
-) -> StorageResult<Option<ArtifactContextPackMaterial>> {
-    let Some(artifact) = load_artifact_record(client, connection_string, artifact_id)? else {
-        return Ok(None);
-    };
-    let note_path = artifact.note_path.clone();
-
-    Ok(Some(ArtifactContextPackMaterial {
-        artifact,
-        segments: load_artifact_segments(client, connection_string, artifact_id)?,
-        imported_note_metadata: imported_note::load_imported_note_metadata(
-            client,
-            connection_string,
-            artifact_id,
-            note_path,
-        )?,
-        inbound_note_links: imported_note::load_inbound_note_links(
-            client,
-            connection_string,
-            artifact_id,
-        )?,
-        artifact_links: artifact_link::load_artifact_links(client, connection_string, artifact_id)?,
-        derived_objects: load_artifact_context_derived_objects(
-            client,
-            connection_string,
-            artifact_id,
-        )?,
-    }))
+) -> StorageResult<usize> {
+    let row = client
+        .query_one(
+            "SELECT COUNT(*) FROM oa_segment WHERE artifact_id = $1",
+            &[&artifact_id],
+        )
+        .map_err(|source| map_pg_err(connection_string, source))?;
+    let count: i64 = row.get(0);
+    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 fn load_artifact_record(
@@ -650,6 +666,19 @@ fn load_artifact_segments(
     Ok(segments)
 }
 
+fn parse_summary_classifications(
+    derived_object_type: DerivedObjectType,
+    object_json: Option<&str>,
+) -> Vec<ClassificationTag> {
+    if derived_object_type != DerivedObjectType::Summary {
+        return Vec::new();
+    }
+    object_json
+        .and_then(|json| serde_json::from_str::<SummaryObjectJson>(json).ok())
+        .map(|summary| summary.classifications)
+        .unwrap_or_default()
+}
+
 fn load_artifact_detail_derived_objects(
     client: &mut Client,
     connection_string: &str,
@@ -657,11 +686,24 @@ fn load_artifact_detail_derived_objects(
 ) -> StorageResult<Vec<ArtifactDetailDerivedObject>> {
     let rows = client
         .query(
-            "SELECT derived_object_id, derived_object_type, title, body_text,
-                    confidence_score::double precision AS confidence_score
-             FROM oa_derived_object
-             WHERE artifact_id = $1 AND object_status = 'active'
-             ORDER BY derived_object_type ASC, derived_object_id ASC",
+            "SELECT DISTINCT d.derived_object_id, d.derived_object_type, d.origin_kind,
+                    d.title, d.body_text,
+                    d.confidence_score::double precision AS confidence_score,
+                    d.scope_id, d.scope_type, d.candidate_key, d.object_json::text,
+                    to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                    to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                    to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to
+             FROM oa_derived_object d
+             WHERE d.object_status = 'active'
+               AND (
+                    d.artifact_id = $1
+                    OR EXISTS (
+                        SELECT 1 FROM oa_object_support s
+                        WHERE s.derived_object_id = d.derived_object_id
+                          AND s.artifact_id = $1
+                    )
+               )
+             ORDER BY d.derived_object_type ASC, d.derived_object_id ASC",
             &[&artifact_id],
         )
         .map_err(|source| map_pg_err(connection_string, source))?;
@@ -669,70 +711,103 @@ fn load_artifact_detail_derived_objects(
     let mut objects = Vec::with_capacity(rows.len());
     for row in rows {
         let derived_object_id: String = row.get(0);
-        let derived_object_type: String = row.get(1);
+        let derived_object_type_str: String = row.get(1);
+        let derived_object_type =
+            DerivedObjectType::parse(&derived_object_type_str).ok_or_else(|| {
+                StorageError::InvalidDerivedObjectType {
+                    artifact_id: artifact_id.to_string(),
+                    value: derived_object_type_str,
+                }
+            })?;
+        let origin_kind_str: String = row.get(2);
+        let origin_kind = OriginKind::parse(&origin_kind_str).ok_or_else(|| {
+            StorageError::InvalidDerivationWrite {
+                detail: format!("invalid origin_kind {origin_kind_str} for {derived_object_id}"),
+            }
+        })?;
+        let scope_type_str: String = row.get(7);
+        let scope_type =
+            ScopeType::parse(&scope_type_str).ok_or_else(|| StorageError::InvalidScopeType {
+                artifact_id: artifact_id.to_string(),
+                value: scope_type_str,
+            })?;
+        let object_json: Option<String> = row.get(9);
+        let classifications =
+            parse_summary_classifications(derived_object_type, object_json.as_deref());
         objects.push(ArtifactDetailDerivedObject {
             derived_object_id: derived_object_id.clone(),
-            derived_object_type: DerivedObjectType::parse(&derived_object_type).ok_or_else(
-                || StorageError::InvalidDerivedObjectType {
-                    artifact_id: artifact_id.to_string(),
-                    value: derived_object_type,
-                },
-            )?,
-            title: row.get(2),
-            body_text: row.get(3),
-            confidence_score: row.try_get(4).map_err(|source| {
+            derived_object_type,
+            origin_kind,
+            title: row.get(3),
+            body_text: row.get(4),
+            confidence_score: row.try_get(5).map_err(|source| {
                 StorageError::ReadDerivedObjectConfidenceScore {
                     artifact_id: artifact_id.to_string(),
                     derived_object_id: derived_object_id.clone(),
                     source: Box::new(source),
                 }
             })?,
+            scope_id: row.get(6),
+            scope_type,
+            candidate_key: row.get(8),
+            classifications,
+            created_at: row.get(10),
+            valid_from: row.get(11),
+            valid_to: row.get(12),
         });
     }
 
     Ok(objects)
 }
 
-fn load_artifact_context_derived_objects(
-    client: &mut Client,
-    connection_string: &str,
-    artifact_id: &str,
-) -> StorageResult<Vec<ArtifactContextDerivedObject>> {
-    let rows = client
-        .query(
-            "SELECT derived_object_id, derived_object_type, title, body_text, scope_id, scope_type, candidate_key
-             FROM oa_derived_object
-             WHERE artifact_id = $1 AND object_status = 'active'
-             ORDER BY derived_object_type ASC, derived_object_id ASC",
-            &[&artifact_id],
-        )
-        .map_err(|source| map_pg_err(connection_string, source))?;
-
-    let mut objects = Vec::with_capacity(rows.len());
-    for row in rows {
-        let derived_object_type: String = row.get(1);
-        objects.push(ArtifactContextDerivedObject {
-            derived_object_id: row.get(0),
-            derived_object_type: DerivedObjectType::parse(&derived_object_type).ok_or_else(
-                || StorageError::InvalidDerivedObjectType {
-                    artifact_id: artifact_id.to_string(),
-                    value: derived_object_type,
-                },
-            )?,
-            title: row.get(2),
-            body_text: row.get(3),
-            scope_id: row.get(4),
-            scope_type: ScopeType::parse(&row.get::<_, String>(5)).ok_or_else(|| {
-                StorageError::InvalidScopeType {
-                    artifact_id: artifact_id.to_string(),
-                    value: row.get(5),
-                }
-            })?,
-            candidate_key: row.get(6),
-        });
-    }
-
-    Ok(objects)
+fn map_derived_object_search_row(
+    row: &postgres::Row,
+    score: Option<f32>,
+    similarity_score: Option<f32>,
+) -> StorageResult<DerivedObjectSearchResult> {
+    let derived_object_id: String = row.get(0);
+    let artifact_id: Option<String> = row.get(1);
+    let err_artifact_id = artifact_id.clone().unwrap_or_default();
+    let derived_object_type_str: String = row.get(2);
+    let origin_kind_str: String = row.get(3);
+    let scope_type_str: String = row.get(4);
+    Ok(DerivedObjectSearchResult {
+        derived_object_id: derived_object_id.clone(),
+        artifact_id,
+        derived_object_type: DerivedObjectType::parse(&derived_object_type_str).ok_or_else(
+            || StorageError::InvalidDerivedObjectType {
+                artifact_id: err_artifact_id.clone(),
+                value: derived_object_type_str,
+            },
+        )?,
+        origin_kind: OriginKind::parse(&origin_kind_str).ok_or_else(|| {
+            StorageError::InvalidDerivationWrite {
+                detail: format!("invalid origin_kind {origin_kind_str} for {derived_object_id}"),
+            }
+        })?,
+        scope_type: ScopeType::parse(&scope_type_str).ok_or_else(|| {
+            StorageError::InvalidScopeType {
+                artifact_id: err_artifact_id.clone(),
+                value: scope_type_str,
+            }
+        })?,
+        title: row.get(5),
+        body_text: row.get(6),
+        candidate_key: row.get(7),
+        confidence_score: row.try_get(8).map_err(|source| {
+            StorageError::ReadDerivedObjectConfidenceScore {
+                artifact_id: err_artifact_id,
+                derived_object_id: derived_object_id.clone(),
+                source: Box::new(source),
+            }
+        })?,
+        created_at: row.get(9),
+        valid_from: row.get(10),
+        valid_to: row.get(11),
+        source_timestamp: row.get(12),
+        score,
+        similarity_score,
+    })
 }
 
 pub fn search_objects(
@@ -749,7 +824,6 @@ pub fn search_objects(
     let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = Vec::new();
     let mut next_param = 1usize;
 
-    // Pre-compute string values so they live long enough for the borrow.
     let query_str: String = filters.query.clone().unwrap_or_default();
     let object_type_str: String = filters
         .object_type
@@ -759,7 +833,7 @@ pub fn search_objects(
     let candidate_key_str: String = filters.candidate_key.clone().unwrap_or_default();
     let artifact_id_str: String = filters.artifact_id.clone().unwrap_or_default();
 
-    let mut conditions = vec!["object_status = 'active'".to_string()];
+    let mut conditions = vec!["d.object_status = 'active'".to_string()];
 
     let query_param_idx: Option<usize> = if filters.query.is_some() {
         let idx = next_param;
@@ -769,7 +843,7 @@ pub fn search_objects(
             idx,
             query_mode.expect("query mode should exist when query exists"),
         );
-        conditions.push(format!("search_tsv @@ {tsquery}"));
+        conditions.push(format!("d.search_tsv @@ {tsquery}"));
         Some(idx)
     } else {
         None
@@ -779,21 +853,23 @@ pub fn search_objects(
         let idx = next_param;
         params.push(&object_type_str);
         next_param += 1;
-        conditions.push(format!("derived_object_type = ${idx}"));
+        conditions.push(format!("d.derived_object_type = ${idx}"));
     }
 
     if filters.candidate_key.is_some() {
         let idx = next_param;
         params.push(&candidate_key_str);
         next_param += 1;
-        conditions.push(format!("candidate_key = ${idx}"));
+        conditions.push(format!("d.candidate_key = ${idx}"));
     }
 
     if filters.artifact_id.is_some() {
         let idx = next_param;
         params.push(&artifact_id_str);
         next_param += 1;
-        conditions.push(format!("artifact_id = ${idx}"));
+        conditions.push(format!(
+            "(d.artifact_id = ${idx} OR EXISTS (SELECT 1 FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id AND s.artifact_id = ${idx}))"
+        ));
     }
 
     let limit_idx = next_param;
@@ -801,33 +877,39 @@ pub fn search_objects(
 
     let order_by = if let Some(idx) = query_param_idx {
         format!(
-            "ts_rank_cd(search_tsv, {}) DESC",
+            "ts_rank_cd(d.search_tsv, {}) DESC, d.derived_object_id ASC",
             tsquery_sql(
                 idx,
                 query_mode.expect("query mode should exist when query exists")
             )
         )
     } else {
-        "derived_object_id ASC".to_string()
+        "COALESCE(d.confidence_score, 0.0) DESC, d.derived_object_id ASC".to_string()
     };
     let score_sql = if let Some(idx) = query_param_idx {
         let tsquery = tsquery_sql(
             idx,
             query_mode.expect("query mode should exist when query exists"),
         );
-        format!("ts_rank_cd(search_tsv, {tsquery})::real")
+        format!("ts_rank_cd(d.search_tsv, {tsquery})::real")
     } else {
         "NULL::real".to_string()
     };
 
     let sql = format!(
-        "SELECT derived_object_id, artifact_id, derived_object_type, title, body_text, \
-                candidate_key, confidence_score::double precision, {} AS score \
-         FROM oa_derived_object \
-         WHERE {} \
-         ORDER BY {} \
+        "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                d.scope_type, d.title, d.body_text, d.candidate_key,
+                d.confidence_score::double precision,
+                to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                {score_sql} AS score
+         FROM oa_derived_object d
+         LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+         WHERE {}
+         ORDER BY {}
          LIMIT ${limit_idx}",
-        score_sql,
         conditions.join(" AND "),
         order_by
     );
@@ -838,30 +920,8 @@ pub fn search_objects(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let derived_object_id: String = row.get(0);
-        let artifact_id: String = row.get(1);
-        let derived_object_type_str: String = row.get(2);
-        results.push(DerivedObjectSearchResult {
-            derived_object_id: derived_object_id.clone(),
-            artifact_id: artifact_id.clone(),
-            derived_object_type: DerivedObjectType::parse(&derived_object_type_str).ok_or_else(
-                || StorageError::InvalidDerivedObjectType {
-                    artifact_id: artifact_id.clone(),
-                    value: derived_object_type_str,
-                },
-            )?,
-            title: row.get(3),
-            body_text: row.get(4),
-            candidate_key: row.get(5),
-            confidence_score: row.try_get(6).map_err(|source| {
-                StorageError::ReadDerivedObjectConfidenceScore {
-                    artifact_id: artifact_id.clone(),
-                    derived_object_id: derived_object_id.clone(),
-                    source: Box::new(source),
-                }
-            })?,
-            score: row.get(7),
-        });
+        let score: Option<f32> = row.get(13);
+        results.push(map_derived_object_search_row(&row, score, None)?);
     }
 
     Ok(results)
@@ -880,7 +940,6 @@ pub fn search_objects_by_embedding(
 
     let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = Vec::new();
     let mut next_param = 1usize;
-    // Inline the vector literal in SQL — pgvector doesn't support TEXT parameter binding.
     let embedding_literal = vector_literal(query_embedding);
 
     let object_type_str: String = filters
@@ -893,7 +952,7 @@ pub fn search_objects_by_embedding(
 
     let mut conditions = vec![
         "d.object_status = 'active'".to_string(),
-        "d.derived_object_type IN ('summary', 'memory', 'relationship', 'entity')".to_string(),
+        "d.derived_object_type IN ('summary', 'memory', 'entity')".to_string(),
     ];
 
     if filters.object_type.is_some() {
@@ -914,18 +973,26 @@ pub fn search_objects_by_embedding(
         let idx = next_param;
         params.push(&artifact_id_str);
         next_param += 1;
-        conditions.push(format!("d.artifact_id = ${idx}"));
+        conditions.push(format!(
+            "(d.artifact_id = ${idx} OR EXISTS (SELECT 1 FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id AND s.artifact_id = ${idx}))"
+        ));
     }
 
     let limit_idx = next_param;
     params.push(&limit);
 
     let sql = format!(
-        "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.title, d.body_text,
-                d.candidate_key, d.confidence_score::double precision,
-                GREATEST(0::real, (1 - (e.embedding <=> '{embedding_literal}'::vector))::real) AS score
+        "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                d.scope_type, d.title, d.body_text, d.candidate_key,
+                d.confidence_score::double precision,
+                to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                GREATEST(0::real, (1 - (e.embedding <=> '{embedding_literal}'::vector))::real) AS similarity_score
          FROM oa_derived_object_embedding e
          JOIN oa_derived_object d ON d.derived_object_id = e.derived_object_id
+         LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
          WHERE {}
          ORDER BY e.embedding <=> '{embedding_literal}'::vector ASC, d.derived_object_id ASC
          LIMIT ${limit_idx}",
@@ -938,30 +1005,8 @@ pub fn search_objects_by_embedding(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let derived_object_id: String = row.get(0);
-        let artifact_id: String = row.get(1);
-        let derived_object_type_str: String = row.get(2);
-        results.push(DerivedObjectSearchResult {
-            derived_object_id: derived_object_id.clone(),
-            artifact_id: artifact_id.clone(),
-            derived_object_type: DerivedObjectType::parse(&derived_object_type_str).ok_or_else(
-                || StorageError::InvalidDerivedObjectType {
-                    artifact_id: artifact_id.clone(),
-                    value: derived_object_type_str,
-                },
-            )?,
-            title: row.get(3),
-            body_text: row.get(4),
-            candidate_key: row.get(5),
-            confidence_score: row.try_get(6).map_err(|source| {
-                StorageError::ReadDerivedObjectConfidenceScore {
-                    artifact_id: artifact_id.clone(),
-                    derived_object_id: derived_object_id.clone(),
-                    source: Box::new(source),
-                }
-            })?,
-            score: row.get(7),
-        });
+        let similarity: Option<f32> = row.get(13);
+        results.push(map_derived_object_search_row(&row, similarity, similarity)?);
     }
 
     Ok(results)
@@ -978,54 +1023,108 @@ pub fn load_active_objects_by_ids(
 
     let rows = client
         .query(
-            "SELECT derived_object_id, artifact_id, derived_object_type, title, body_text,
-                    candidate_key, confidence_score::double precision
-             FROM oa_derived_object
-             WHERE object_status = 'active'
-               AND derived_object_id = ANY($1)
-             ORDER BY derived_object_id ASC",
+            "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                    d.scope_type, d.title, d.body_text, d.candidate_key,
+                    d.confidence_score::double precision,
+                    to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                    to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                    to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+             FROM oa_derived_object d
+             LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+             WHERE d.object_status = 'active'
+               AND d.derived_object_id = ANY($1)
+             ORDER BY d.derived_object_id ASC",
             &[&derived_object_ids],
         )
         .map_err(|source| map_pg_err(connection_string, source))?;
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let derived_object_id: String = row.get(0);
-        let artifact_id: String = row.get(1);
-        let derived_object_type_str: String = row.get(2);
-        results.push(DerivedObjectSearchResult {
-            derived_object_id: derived_object_id.clone(),
-            artifact_id: artifact_id.clone(),
-            derived_object_type: DerivedObjectType::parse(&derived_object_type_str).ok_or_else(
-                || StorageError::InvalidDerivedObjectType {
-                    artifact_id: artifact_id.clone(),
-                    value: derived_object_type_str,
-                },
-            )?,
-            title: row.get(3),
-            body_text: row.get(4),
-            candidate_key: row.get(5),
-            confidence_score: row.try_get(6).map_err(|source| {
-                StorageError::ReadDerivedObjectConfidenceScore {
-                    artifact_id: artifact_id.clone(),
-                    derived_object_id: derived_object_id.clone(),
-                    source: Box::new(source),
-                }
-            })?,
-            score: None,
-        });
+        results.push(map_derived_object_search_row(&row, None, None)?);
     }
 
     Ok(results)
 }
 
+pub fn load_active_objects_by_ids_for_artifact(
+    client: &mut Client,
+    connection_string: &str,
+    derived_object_ids: &[String],
+    artifact_id: &str,
+) -> StorageResult<Vec<DerivedObjectSearchResult>> {
+    if derived_object_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let rows = client
+        .query(
+            "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                    d.scope_type, d.title, d.body_text, d.candidate_key,
+                    d.confidence_score::double precision,
+                    to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                    to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                    to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+             FROM oa_derived_object d
+             LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+             WHERE d.object_status = 'active'
+               AND d.derived_object_id = ANY($1)
+               AND (
+                   d.artifact_id = $2
+                   OR EXISTS (
+                       SELECT 1 FROM oa_object_support s
+                       WHERE s.derived_object_id = d.derived_object_id
+                         AND s.artifact_id = $2
+                   )
+               )
+             ORDER BY d.derived_object_id ASC",
+            &[&derived_object_ids, &artifact_id],
+        )
+        .map_err(|source| map_pg_err(connection_string, source))?;
+
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        results.push(map_derived_object_search_row(&row, None, None)?);
+    }
+
+    Ok(results)
+}
+
+pub fn load_object_by_id(
+    client: &mut Client,
+    connection_string: &str,
+    derived_object_id: &str,
+) -> StorageResult<Option<DerivedObjectSearchResult>> {
+    let row = client
+        .query_opt(
+            "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                    d.scope_type, d.title, d.body_text, d.candidate_key,
+                    d.confidence_score::double precision,
+                    to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                    to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                    to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+             FROM oa_derived_object d
+             LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+             WHERE d.derived_object_id = $1",
+            &[&derived_object_id],
+        )
+        .map_err(|source| map_pg_err(connection_string, source))?;
+
+    row.as_ref()
+        .map(|row| map_derived_object_search_row(row, None, None))
+        .transpose()
+}
+
 pub fn find_related_by_candidate_keys(
     client: &mut Client,
     connection_string: &str,
-    artifact_id: &str,
+    exclude_artifact_id: Option<&str>,
+    exclude_object_id: Option<&str>,
     candidate_keys: &[String],
     limit: usize,
-) -> StorageResult<Vec<RelatedDerivedObject>> {
+) -> StorageResult<Vec<DerivedObjectSearchResult>> {
     if candidate_keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -1034,45 +1133,76 @@ pub fn find_related_by_candidate_keys(
         detail: format!("limit {limit} exceeds Postgres BIGINT range"),
     })?;
 
-    let rows = client
-        .query(
-            "SELECT derived_object_id, artifact_id, derived_object_type, title, body_text,
-                    candidate_key, confidence_score::double precision
-             FROM oa_derived_object
-             WHERE object_status = 'active'
-               AND artifact_id <> $1
-               AND candidate_key = ANY($2)
-             ORDER BY candidate_key ASC, derived_object_id ASC
-             LIMIT $3",
-            &[&artifact_id, &candidate_keys, &limit],
-        )
-        .map_err(|source| map_pg_err(connection_string, source))?;
+    let rows = if let Some(excluded_art) = exclude_artifact_id {
+        let exclude_obj = exclude_object_id.map(str::to_string);
+        client
+            .query(
+                "SELECT derived_object_id, artifact_id, derived_object_type, origin_kind,
+                        scope_type, title, body_text, candidate_key, confidence_score,
+                        created_at, valid_from, valid_to, source_timestamp
+                 FROM (
+                     SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                            d.scope_type, d.title, d.body_text, d.candidate_key,
+                            d.confidence_score::double precision AS confidence_score,
+                            to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                            to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                            to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                            to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                     FROM oa_derived_object d
+                     JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+                     WHERE d.object_status = 'active'
+                       AND d.candidate_key = ANY($1)
+                       AND d.artifact_id IS NOT NULL
+                       AND d.artifact_id <> $2
+                       AND ($3::text IS NULL OR d.derived_object_id <> $3)
+                     UNION ALL
+                     SELECT DISTINCT d.derived_object_id, s.artifact_id AS artifact_id, d.derived_object_type, d.origin_kind,
+                            d.scope_type, d.title, d.body_text, d.candidate_key,
+                            d.confidence_score::double precision AS confidence_score,
+                            to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                            to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                            to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                            to_char(COALESCE(sa.ended_at, sa.started_at, sa.created_at_source, sa.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                     FROM oa_derived_object d
+                     JOIN oa_object_support s ON s.derived_object_id = d.derived_object_id
+                     JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id
+                     WHERE d.object_status = 'active'
+                       AND d.candidate_key = ANY($1)
+                       AND d.artifact_id IS NULL
+                       AND s.artifact_id <> $2
+                       AND ($3::text IS NULL OR d.derived_object_id <> $3)
+                 ) related
+                 ORDER BY candidate_key ASC, derived_object_id ASC, artifact_id ASC
+                 LIMIT $4",
+                &[&candidate_keys, &excluded_art, &exclude_obj, &limit],
+            )
+            .map_err(|source| map_pg_err(connection_string, source))?
+    } else {
+        let exclude_obj = exclude_object_id.map(str::to_string);
+        client
+            .query(
+                "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                        d.scope_type, d.title, d.body_text, d.candidate_key,
+                        d.confidence_score::double precision,
+                        to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                        to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                        to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                        to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                 FROM oa_derived_object d
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+                 WHERE d.object_status = 'active'
+                   AND d.candidate_key = ANY($1)
+                   AND ($2::text IS NULL OR d.derived_object_id <> $2)
+                 ORDER BY d.candidate_key ASC, d.derived_object_id ASC
+                 LIMIT $3",
+                &[&candidate_keys, &exclude_obj, &limit],
+            )
+            .map_err(|source| map_pg_err(connection_string, source))?
+    };
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let derived_object_id: String = row.get(0);
-        let row_artifact_id: String = row.get(1);
-        let derived_object_type_str: String = row.get(2);
-        results.push(RelatedDerivedObject {
-            derived_object_id: derived_object_id.clone(),
-            artifact_id: row_artifact_id.clone(),
-            derived_object_type: DerivedObjectType::parse(&derived_object_type_str).ok_or_else(
-                || StorageError::InvalidDerivedObjectType {
-                    artifact_id: row_artifact_id.clone(),
-                    value: derived_object_type_str,
-                },
-            )?,
-            title: row.get(3),
-            body_text: row.get(4),
-            candidate_key: row.get(5),
-            confidence_score: row.try_get(6).map_err(|source| {
-                StorageError::ReadDerivedObjectConfidenceScore {
-                    artifact_id: row_artifact_id,
-                    derived_object_id,
-                    source: Box::new(source),
-                }
-            })?,
-        });
+        results.push(map_derived_object_search_row(&row, None, None)?);
     }
 
     Ok(results)
@@ -1081,60 +1211,71 @@ pub fn find_related_by_candidate_keys(
 pub fn find_related_by_embedding(
     client: &mut Client,
     connection_string: &str,
-    artifact_id: &str,
+    exclude_artifact_id: Option<&str>,
+    exclude_object_id: Option<&str>,
     derived_object_type: DerivedObjectType,
     query_embedding: &[f32],
     limit: usize,
-) -> StorageResult<Vec<RelatedDerivedObjectEmbeddingMatch>> {
+) -> StorageResult<Vec<DerivedObjectSearchResult>> {
     let limit = i64::try_from(limit).map_err(|_| StorageError::InvalidDerivationWrite {
         detail: format!("limit {limit} exceeds Postgres BIGINT range"),
     })?;
-    let derived_object_type = derived_object_type.as_str().to_string();
+    let derived_object_type_str = derived_object_type.as_str().to_string();
     let embedding_literal = vector_literal(query_embedding);
 
+    let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = vec![&derived_object_type_str];
+    let mut conditions = vec![
+        "d.object_status = 'active'".to_string(),
+        "d.derived_object_type = $1".to_string(),
+    ];
+    let mut next_param = 2usize;
+
+    let exclude_art_str = exclude_artifact_id.unwrap_or_default().to_string();
+    let exclude_obj_str = exclude_object_id.unwrap_or_default().to_string();
+
+    if exclude_artifact_id.is_some() {
+        let idx = next_param;
+        params.push(&exclude_art_str);
+        next_param += 1;
+        conditions.push(format!(
+            "(d.artifact_id IS NULL OR d.artifact_id <> ${idx})"
+        ));
+    }
+    if exclude_object_id.is_some() {
+        let idx = next_param;
+        params.push(&exclude_obj_str);
+        next_param += 1;
+        conditions.push(format!("d.derived_object_id <> ${idx}"));
+    }
+    let limit_idx = next_param;
+    params.push(&limit);
+
     let sql = format!(
-        "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.title, d.body_text,
-                d.candidate_key, d.confidence_score::double precision,
-                GREATEST(0::real, (1 - (e.embedding <=> '{embedding_literal}'::vector))::real) AS score
+        "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                d.scope_type, d.title, d.body_text, d.candidate_key,
+                d.confidence_score::double precision,
+                to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
+                to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                GREATEST(0::real, (1 - (e.embedding <=> '{embedding_literal}'::vector))::real) AS similarity_score
          FROM oa_derived_object_embedding e
          JOIN oa_derived_object d ON d.derived_object_id = e.derived_object_id
-         WHERE d.object_status = 'active'
-           AND d.artifact_id <> $1
-           AND d.derived_object_type = $2
+         LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+         WHERE {}
          ORDER BY e.embedding <=> '{embedding_literal}'::vector ASC, d.derived_object_id ASC
-         LIMIT $3"
+         LIMIT ${limit_idx}",
+        conditions.join(" AND ")
     );
 
     let rows = client
-        .query(&sql, &[&artifact_id, &derived_object_type, &limit])
+        .query(&sql, &params)
         .map_err(|source| map_pg_err(connection_string, source))?;
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let derived_object_id: String = row.get(0);
-        let row_artifact_id: String = row.get(1);
-        let derived_object_type_str: String = row.get(2);
-        results.push(RelatedDerivedObjectEmbeddingMatch {
-            derived_object_id: derived_object_id.clone(),
-            artifact_id: row_artifact_id.clone(),
-            derived_object_type: DerivedObjectType::parse(&derived_object_type_str).ok_or_else(
-                || StorageError::InvalidDerivedObjectType {
-                    artifact_id: row_artifact_id.clone(),
-                    value: derived_object_type_str,
-                },
-            )?,
-            title: row.get(3),
-            body_text: row.get(4),
-            candidate_key: row.get(5),
-            confidence_score: row.try_get(6).map_err(|source| {
-                StorageError::ReadDerivedObjectConfidenceScore {
-                    artifact_id: row_artifact_id.clone(),
-                    derived_object_id: derived_object_id.clone(),
-                    source: Box::new(source),
-                }
-            })?,
-            similarity_score: row.get(7),
-        });
+        let similarity: Option<f32> = row.get(13);
+        results.push(map_derived_object_search_row(&row, similarity, similarity)?);
     }
 
     Ok(results)
@@ -1144,71 +1285,163 @@ pub fn get_related_objects(
     client: &mut Client,
     connection_string: &str,
     derived_object_id: &str,
+    include_inactive: bool,
     limit: usize,
 ) -> StorageResult<Vec<GraphRelatedEntry>> {
-    let limit = i64::try_from(limit).map_err(|_| StorageError::InvalidDerivationWrite {
+    let limit_i64 = i64::try_from(limit).map_err(|_| StorageError::InvalidDerivationWrite {
         detail: format!("limit {limit} exceeds Postgres BIGINT range"),
     })?;
 
-    let sql = "
-        SELECT d.derived_object_id, d.artifact_id, d.derived_object_type,
-               d.title, d.body_text,
-               'archive_link'::text AS relation_kind,
-               al.link_type, al.confidence_score::double precision, al.rationale
-        FROM oa_archive_link al
-        JOIN oa_derived_object d
-          ON d.derived_object_id = CASE
-               WHEN al.source_object_id = $1 THEN al.target_object_id
-               ELSE al.source_object_id END
-        WHERE (al.source_object_id = $1 OR al.target_object_id = $1)
-          AND d.object_status = 'active'
+    let active_filter = if include_inactive {
+        ""
+    } else {
+        "AND al.invalidated_at IS NULL AND d.object_status = 'active'"
+    };
+    let archive_sql = format!(
+        "SELECT al.archive_link_id,
+                CASE WHEN al.source_object_id = $1 THEN 'outgoing' ELSE 'incoming' END AS direction,
+                d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
+                d.title, d.body_text,
+                al.link_type, al.predicate, al.confidence_score::double precision, al.rationale,
+                to_char(al.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
+                to_char(al.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                to_char(al.invalidated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS invalidated_at
+         FROM oa_archive_link al
+         JOIN oa_derived_object d
+           ON d.derived_object_id = CASE
+                WHEN al.source_object_id = $1 THEN al.target_object_id
+                ELSE al.source_object_id
+              END
+         WHERE (al.source_object_id = $1 OR al.target_object_id = $1)
+           {active_filter}
+         ORDER BY al.created_at DESC, al.archive_link_id ASC
+         LIMIT $2"
+    );
 
-        UNION ALL
-
-        SELECT DISTINCT d.derived_object_id, d.artifact_id, d.derived_object_type,
-               d.title, d.body_text,
-               'shared_candidate_key'::text AS relation_kind,
-               NULL::text, NULL::float8, NULL::text
-        FROM oa_derived_object source
-        JOIN oa_derived_object d
-          ON d.candidate_key = source.candidate_key
-         AND d.derived_object_id != source.derived_object_id
-        WHERE source.derived_object_id = $1
-          AND COALESCE(source.candidate_key, '') <> ''
-          AND d.object_status = 'active'
-
-        LIMIT $2
-    ";
-
-    let rows = client
-        .query(sql, &[&derived_object_id, &limit])
+    let archive_rows = client
+        .query(&archive_sql, &[&derived_object_id, &limit_i64])
         .map_err(|source| map_pg_err(connection_string, source))?;
 
-    let mut results = Vec::with_capacity(rows.len());
-    let mut seen = std::collections::HashSet::new();
-    for row in rows {
-        let obj_id: String = row.get(0);
-        if !seen.insert(obj_id.clone()) {
+    let mut results = Vec::with_capacity(archive_rows.len());
+    let mut seen_link_ids = std::collections::HashSet::new();
+    let mut seen_key_neighbors = std::collections::HashSet::new();
+
+    for row in archive_rows {
+        let archive_link_id: String = row.get(0);
+        if !seen_link_ids.insert(archive_link_id.clone()) {
             continue;
         }
-        let artifact_id: String = row.get(1);
-        let derived_object_type_str: String = row.get(2);
+        let dir_str: String = row.get(1);
+        let direction = if dir_str == "outgoing" {
+            LinkDirection::Outgoing
+        } else {
+            LinkDirection::Incoming
+        };
+        let obj_id: String = row.get(2);
+        let artifact_id: Option<String> = row.get(3);
+        let err_artifact_id = artifact_id.clone().unwrap_or_default();
+        let derived_object_type_str: String = row.get(4);
+        let object_status_str: String = row.get(5);
+        let link_type_str: String = row.get(8);
+        let object_status = ObjectStatus::parse(&object_status_str).ok_or_else(|| {
+            StorageError::InvalidDerivationWrite {
+                detail: format!("invalid object_status {object_status_str} for {obj_id}"),
+            }
+        })?;
+        let link_type = ArchiveLinkType::parse(&link_type_str).ok_or_else(|| {
+            StorageError::InvalidDerivationWrite {
+                detail: format!("invalid link_type {link_type_str} for {archive_link_id}"),
+            }
+        })?;
+
+        seen_key_neighbors.insert(obj_id.clone());
         results.push(GraphRelatedEntry {
+            archive_link_id: Some(archive_link_id),
+            direction: Some(direction),
             derived_object_id: obj_id,
-            artifact_id: artifact_id.clone(),
+            artifact_id,
             derived_object_type: DerivedObjectType::parse(&derived_object_type_str).ok_or_else(
                 || StorageError::InvalidDerivedObjectType {
-                    artifact_id: artifact_id.clone(),
+                    artifact_id: err_artifact_id,
                     value: derived_object_type_str,
                 },
             )?,
-            title: row.get(3),
-            body_text: row.get(4),
-            relation_kind: row.get(5),
-            link_type: row.get(6),
-            confidence_score: row.get(7),
-            rationale: row.get(8),
+            object_status,
+            title: row.get(6),
+            body_text: row.get(7),
+            relation_kind: "archive_link".to_string(),
+            link_type: Some(link_type),
+            predicate: row.get(9),
+            confidence_score: row.get(10),
+            rationale: row.get(11),
+            valid_from: row.get(12),
+            valid_to: row.get(13),
+            invalidated_at: row.get(14),
         });
+    }
+
+    let remaining = limit.saturating_sub(results.len());
+    if remaining > 0 {
+        let remaining_i64 = i64::try_from(remaining).unwrap_or(limit_i64);
+        let seen_ids: Vec<String> = seen_key_neighbors.iter().cloned().collect();
+        let candidate_rows = client
+            .query(
+                "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
+                        d.title, d.body_text
+                 FROM oa_derived_object source
+                 JOIN oa_derived_object d
+                   ON d.candidate_key = source.candidate_key
+                  AND d.derived_object_id <> source.derived_object_id
+                 WHERE source.derived_object_id = $1
+                   AND COALESCE(source.candidate_key, '') <> ''
+                   AND d.object_status = 'active'
+                   AND NOT (d.derived_object_id = ANY($3))
+                 ORDER BY d.derived_object_id ASC
+                 LIMIT $2",
+                &[&derived_object_id, &remaining_i64, &seen_ids],
+            )
+            .map_err(|source| map_pg_err(connection_string, source))?;
+
+        for row in candidate_rows {
+            let obj_id: String = row.get(0);
+            if !seen_key_neighbors.insert(obj_id.clone()) {
+                continue;
+            }
+            let artifact_id: Option<String> = row.get(1);
+            let err_artifact_id = artifact_id.clone().unwrap_or_default();
+            let derived_object_type_str: String = row.get(2);
+            let object_status_str: String = row.get(3);
+            let object_status = ObjectStatus::parse(&object_status_str).ok_or_else(|| {
+                StorageError::InvalidDerivationWrite {
+                    detail: format!("invalid object_status {object_status_str} for {obj_id}"),
+                }
+            })?;
+            results.push(GraphRelatedEntry {
+                archive_link_id: None,
+                direction: None,
+                derived_object_id: obj_id,
+                artifact_id,
+                derived_object_type: DerivedObjectType::parse(&derived_object_type_str)
+                    .ok_or_else(|| StorageError::InvalidDerivedObjectType {
+                        artifact_id: err_artifact_id,
+                        value: derived_object_type_str,
+                    })?,
+                object_status,
+                title: row.get(4),
+                body_text: row.get(5),
+                relation_kind: "shared_candidate_key".to_string(),
+                link_type: None,
+                predicate: None,
+                confidence_score: None,
+                rationale: None,
+                valid_from: None,
+                valid_to: None,
+                invalidated_at: None,
+            });
+            if results.len() >= limit {
+                break;
+            }
+        }
     }
 
     Ok(results)

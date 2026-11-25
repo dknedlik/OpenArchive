@@ -2,19 +2,22 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 
 use crate::error::StorageError;
 use crate::storage::retrieval_read_store::{
-    ArchiveSearchCandidate, ArchiveSearchReadStore, ArtifactContextDerivedObject,
-    ArtifactContextPackMaterial, ArtifactContextPackReadStore, ArtifactDetailDerivedObject,
+    ArchiveSearchCandidate, ArchiveSearchReadStore, ArtifactDetailDerivedObject,
     ArtifactDetailReadStore, ArtifactDetailRecord, ArtifactDetailSegment, ArtifactDetailView,
     CrossArtifactReadStore, DerivedObjectLookupStore, DerivedObjectSearchResult,
-    DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, RelatedDerivedObject,
-    RelatedDerivedObjectEmbeddingMatch, SearchCandidateKind, SearchFilters,
+    DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, SearchCandidateKind,
+    SearchFilters,
 };
-use crate::storage::types::{DerivedObjectType, RetrievalIntent, RetrievedContextItem};
+use crate::storage::types::{
+    ClassificationTag, DerivedObjectType, LinkDirection, RetrievalIntent, RetrievedContextItem,
+    SummaryObjectJson,
+};
 use crate::storage::ArchiveRetrievalStore;
 
 use super::links::{load_artifact_links, load_imported_note_metadata, load_inbound_note_links};
 use super::{
-    db_err, open_connection, parse_derived_object_type, parse_scope_type, parse_source_type,
+    db_err, open_connection, parse_archive_link_type, parse_derived_object_type,
+    parse_object_status, parse_origin_kind, parse_scope_type, parse_source_type,
     SqliteRetrievalReadStore, StorageResult,
 };
 
@@ -215,28 +218,79 @@ pub(super) fn load_artifact_segments(
         })
 }
 
+pub(super) fn count_artifact_segments(
+    connection: &Connection,
+    artifact_id: &str,
+) -> StorageResult<usize> {
+    let count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM oa_segment WHERE artifact_id = ?1",
+            [artifact_id],
+            |row| row.get(0),
+        )
+        .map_err(|source| StorageError::InvalidDerivationWrite {
+            detail: format!("failed to count artifact segments for {artifact_id}: {source}"),
+        })?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+fn parse_summary_classifications(
+    derived_object_type: DerivedObjectType,
+    object_json: Option<&str>,
+) -> Vec<ClassificationTag> {
+    if derived_object_type != DerivedObjectType::Summary {
+        return Vec::new();
+    }
+    object_json
+        .and_then(|json| serde_json::from_str::<SummaryObjectJson>(json).ok())
+        .map(|summary| summary.classifications)
+        .unwrap_or_default()
+}
+
 pub(super) fn load_artifact_detail_derived_objects(
     connection: &Connection,
     artifact_id: &str,
 ) -> StorageResult<Vec<ArtifactDetailDerivedObject>> {
     let mut stmt = connection
         .prepare(
-            "SELECT derived_object_id, derived_object_type, title, body_text, confidence_score
-             FROM oa_derived_object
-             WHERE artifact_id = ?1 AND object_status = 'active'
-             ORDER BY derived_object_type ASC, derived_object_id ASC",
+            "SELECT DISTINCT d.derived_object_id, d.derived_object_type, d.origin_kind,
+                    d.title, d.body_text, d.confidence_score, d.scope_id, d.scope_type,
+                    d.candidate_key, d.object_json, d.created_at, d.valid_from, d.valid_to
+             FROM oa_derived_object d
+             WHERE d.object_status = 'active'
+               AND (
+                    d.artifact_id = ?1
+                    OR EXISTS (
+                        SELECT 1 FROM oa_object_support s
+                        WHERE s.derived_object_id = d.derived_object_id
+                          AND s.artifact_id = ?1
+                    )
+               )
+             ORDER BY d.derived_object_type ASC, d.derived_object_id ASC",
         )
         .map_err(|source| StorageError::InvalidDerivationWrite {
             detail: format!("failed to prepare artifact derived objects query: {source}"),
         })?;
     let rows = stmt
         .query_map([artifact_id], |row| {
+            let derived_object_type = parse_derived_object_type(row.get(1)?)?;
+            let object_json: Option<String> = row.get(9)?;
+            let classifications =
+                parse_summary_classifications(derived_object_type, object_json.as_deref());
             Ok(ArtifactDetailDerivedObject {
                 derived_object_id: row.get(0)?,
-                derived_object_type: parse_derived_object_type(row.get(1)?)?,
-                title: row.get(2)?,
-                body_text: row.get(3)?,
-                confidence_score: row.get(4)?,
+                derived_object_type,
+                origin_kind: parse_origin_kind(row.get(2)?)?,
+                title: row.get(3)?,
+                body_text: row.get(4)?,
+                confidence_score: row.get(5)?,
+                scope_id: row.get(6)?,
+                scope_type: parse_scope_type(row.get(7)?)?,
+                candidate_key: row.get(8)?,
+                classifications,
+                created_at: row.get(10)?,
+                valid_from: row.get(11)?,
+                valid_to: row.get(12)?,
             })
         })
         .map_err(|source| StorageError::InvalidDerivationWrite {
@@ -245,41 +299,6 @@ pub(super) fn load_artifact_detail_derived_objects(
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|source| StorageError::InvalidDerivationWrite {
             detail: format!("failed to map artifact derived objects: {source}"),
-        })
-}
-
-pub(super) fn load_artifact_context_derived_objects(
-    connection: &Connection,
-    artifact_id: &str,
-) -> StorageResult<Vec<ArtifactContextDerivedObject>> {
-    let mut stmt = connection
-        .prepare(
-            "SELECT derived_object_id, derived_object_type, title, body_text, scope_id, scope_type, candidate_key
-             FROM oa_derived_object
-             WHERE artifact_id = ?1 AND object_status = 'active'
-             ORDER BY derived_object_type ASC, derived_object_id ASC",
-        )
-        .map_err(|source| StorageError::InvalidDerivationWrite {
-            detail: format!("failed to prepare context derived objects query: {source}"),
-        })?;
-    let rows = stmt
-        .query_map([artifact_id], |row| {
-            Ok(ArtifactContextDerivedObject {
-                derived_object_id: row.get(0)?,
-                derived_object_type: parse_derived_object_type(row.get(1)?)?,
-                title: row.get(2)?,
-                body_text: row.get(3)?,
-                scope_id: row.get(4)?,
-                scope_type: parse_scope_type(row.get(5)?)?,
-                candidate_key: row.get(6)?,
-            })
-        })
-        .map_err(|source| StorageError::InvalidDerivationWrite {
-            detail: format!("failed to load context derived objects: {source}"),
-        })?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|source| StorageError::InvalidDerivationWrite {
-            detail: format!("failed to map context derived objects: {source}"),
         })
 }
 
@@ -300,21 +319,20 @@ impl ArchiveRetrievalStore for SqliteRetrievalReadStore {
             let pattern = format!("%{query_text}%");
             let derived_type_filter = match intent.intent_type.as_str() {
                 "memory_match" => Some("memory"),
-                "relationship_lookup" => Some("relationship"),
-                "topic_lookup" => None,
-                "contradiction_check" => None,
-                "entity_lookup" => None,
+                "topic_lookup" => Some("summary"),
+                "contradiction_check" => Some("memory"),
+                "entity_lookup" => Some("entity"),
                 _ => None,
             };
             let mut stmt = connection
                 .prepare(
-                    "SELECT derived_object_type, derived_object_id, artifact_id, title, body_text,
+                    "SELECT derived_object_type, derived_object_id, COALESCE(artifact_id, ''), title, body_text,
                             CASE
                                 WHEN lower(coalesce(title, '')) LIKE ?2 THEN 'title'
                                 ELSE 'body_text'
                             END
                      FROM oa_derived_object
-                     WHERE artifact_id <> ?1
+                     WHERE (artifact_id IS NULL OR artifact_id <> ?1)
                        AND object_status = 'active'
                        AND (?3 IS NULL OR derived_object_type = ?3)
                        AND (
@@ -522,8 +540,26 @@ impl ArchiveSearchReadStore for SqliteRetrievalReadStore {
         }
 
         if let Some(match_expr) = fts_match.as_ref() {
+            let has_artifact_filters = filters.source_type.is_some()
+                || filters.tag.is_some()
+                || filters.alias.is_some()
+                || filters.path_prefix.is_some();
             let mut values: Vec<String> = vec![match_expr.clone()];
-            let filter_sql = artifact_filter_conditions(filters, "a", &mut values);
+            let artifact_clause = if has_artifact_filters {
+                let direct_filter = artifact_filter_conditions(filters, "a", &mut values);
+                let support_filter = artifact_filter_conditions(filters, "sa", &mut values);
+                format!(
+                    "((d.artifact_id IS NOT NULL AND {direct_filter}) OR \
+                      (d.artifact_id IS NULL AND EXISTS ( \
+                          SELECT 1 FROM oa_object_support s \
+                          JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id \
+                          WHERE s.derived_object_id = d.derived_object_id \
+                            AND {support_filter} \
+                      )))"
+                )
+            } else {
+                "1 = 1".to_string()
+            };
             if let Some(object_type) = filters.object_type {
                 values.push(object_type.as_str().to_string());
             }
@@ -540,10 +576,10 @@ impl ArchiveSearchReadStore for SqliteRetrievalReadStore {
                         a.started_at, a.ended_at
                  FROM oa_derived_object_fts
                  JOIN oa_derived_object d ON d.rowid = oa_derived_object_fts.rowid
-                 JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE oa_derived_object_fts MATCH ?1
                    AND d.object_status = 'active'
-                   AND {filter_sql}
+                   AND {artifact_clause}
                    {object_filter}
                  ORDER BY rank_score ASC
                  LIMIT ?"
@@ -628,10 +664,23 @@ impl ArchiveSearchReadStore for SqliteRetrievalReadStore {
 }
 
 impl ArtifactDetailReadStore for SqliteRetrievalReadStore {
-    fn load_artifact_detail(&self, artifact_id: &str) -> StorageResult<Option<ArtifactDetailView>> {
+    fn load_artifact_detail(
+        &self,
+        artifact_id: &str,
+        include_segments: bool,
+    ) -> StorageResult<Option<ArtifactDetailView>> {
         let connection = open_connection(&self.config)?;
         let Some(artifact) = load_artifact_record(&connection, artifact_id)? else {
             return Ok(None);
+        };
+        let (segment_count, segments) = if include_segments {
+            let loaded = load_artifact_segments(&connection, artifact_id)?;
+            (loaded.len(), loaded)
+        } else {
+            (
+                count_artifact_segments(&connection, artifact_id)?,
+                Vec::new(),
+            )
         };
         Ok(Some(ArtifactDetailView {
             imported_note_metadata: load_imported_note_metadata(
@@ -641,35 +690,36 @@ impl ArtifactDetailReadStore for SqliteRetrievalReadStore {
             )?,
             inbound_note_links: load_inbound_note_links(&connection, artifact_id)?,
             artifact_links: load_artifact_links(&connection, artifact_id)?,
-            segments: load_artifact_segments(&connection, artifact_id)?,
+            segment_count,
+            segments,
             artifact,
             derived_objects: load_artifact_detail_derived_objects(&connection, artifact_id)?,
         }))
     }
 }
 
-impl ArtifactContextPackReadStore for SqliteRetrievalReadStore {
-    fn load_artifact_context_pack_material(
-        &self,
-        artifact_id: &str,
-    ) -> StorageResult<Option<ArtifactContextPackMaterial>> {
-        let connection = open_connection(&self.config)?;
-        let Some(artifact) = load_artifact_record(&connection, artifact_id)? else {
-            return Ok(None);
-        };
-        Ok(Some(ArtifactContextPackMaterial {
-            segments: load_artifact_segments(&connection, artifact_id)?,
-            imported_note_metadata: load_imported_note_metadata(
-                &connection,
-                artifact_id,
-                artifact.note_path.clone(),
-            )?,
-            inbound_note_links: load_inbound_note_links(&connection, artifact_id)?,
-            artifact_links: load_artifact_links(&connection, artifact_id)?,
-            derived_objects: load_artifact_context_derived_objects(&connection, artifact_id)?,
-            artifact,
-        }))
-    }
+fn map_derived_object_search_row(
+    row: &rusqlite::Row<'_>,
+    score: Option<f32>,
+    similarity_score: Option<f32>,
+) -> rusqlite::Result<DerivedObjectSearchResult> {
+    Ok(DerivedObjectSearchResult {
+        derived_object_id: row.get(0)?,
+        artifact_id: row.get(1)?,
+        derived_object_type: parse_derived_object_type(row.get(2)?)?,
+        origin_kind: parse_origin_kind(row.get(3)?)?,
+        scope_type: parse_scope_type(row.get(4)?)?,
+        title: row.get(5)?,
+        body_text: row.get(6)?,
+        candidate_key: row.get(7)?,
+        confidence_score: row.get(8)?,
+        created_at: row.get(9)?,
+        valid_from: row.get(10)?,
+        valid_to: row.get(11)?,
+        source_timestamp: row.get(12)?,
+        score,
+        similarity_score,
+    })
 }
 
 impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
@@ -680,10 +730,6 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
     ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
         let connection = open_connection(&self.config)?;
 
-        // If the caller provided a free-text query, rewrite it through the
-        // shared FTS5 builder and rank with bm25. Otherwise fall back to a
-        // plain confidence-ordered scan so callers that filter only by type /
-        // candidate_key / artifact_id keep working.
         let normalized_query = filters
             .query
             .as_ref()
@@ -697,14 +743,17 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
         let (from_clause, rank_select, order_clause) = if fts_match.is_some() {
             (
                 "oa_derived_object_fts \
-                 JOIN oa_derived_object d ON d.rowid = oa_derived_object_fts.rowid"
+                 JOIN oa_derived_object d ON d.rowid = oa_derived_object_fts.rowid \
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id"
                     .to_string(),
                 ", bm25(oa_derived_object_fts) AS rank_score".to_string(),
                 "ORDER BY rank_score ASC".to_string(),
             )
         } else {
             (
-                "oa_derived_object d".to_string(),
+                "oa_derived_object d \
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id"
+                    .to_string(),
                 ", NULL AS rank_score".to_string(),
                 "ORDER BY COALESCE(d.confidence_score, 0.0) DESC, d.derived_object_id ASC"
                     .to_string(),
@@ -724,14 +773,20 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
             values.push(candidate_key.clone());
         }
         if let Some(artifact_id) = filters.artifact_id.as_ref() {
-            conditions.push("d.artifact_id = ?".to_string());
+            conditions.push(
+                "(d.artifact_id = ? OR EXISTS (SELECT 1 FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id AND s.artifact_id = ?))"
+                    .to_string(),
+            );
+            values.push(artifact_id.clone());
             values.push(artifact_id.clone());
         }
         values.push(limit.to_string());
 
         let sql = format!(
-            "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type,
-                    d.title, d.body_text, d.candidate_key, d.confidence_score
+            "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                    d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
+                    d.created_at, d.valid_from, d.valid_to,
+                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
                     {rank_select}
              FROM {from_clause}
              WHERE {where_clause}
@@ -747,20 +802,8 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
             .map_err(|source| db_err(&self.config, source))?;
         let rows = stmt
             .query_map(params_from_iter(values.iter()), |row| {
-                let bm25: Option<f64> = row.get(7)?;
-                Ok(DerivedObjectSearchResult {
-                    derived_object_id: row.get(0)?,
-                    artifact_id: row.get(1)?,
-                    derived_object_type: parse_derived_object_type(row.get(2)?)?,
-                    title: row.get(3)?,
-                    body_text: row.get(4)?,
-                    candidate_key: row.get(5)?,
-                    confidence_score: row.get(6)?,
-                    // Surface a positive lexical relevance score (higher = better).
-                    // `app::search::normalize_lexical_score` re-normalizes this
-                    // before blending with semantic scores.
-                    score: bm25.map(|value| (-value) as f32),
-                })
+                let bm25: Option<f64> = row.get(13)?;
+                map_derived_object_search_row(row, bm25.map(|value| (-value) as f32), None)
             })
             .map_err(|source| db_err(&self.config, source))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -782,85 +825,139 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
     fn get_related_objects(
         &self,
         derived_object_id: &str,
+        include_inactive: bool,
         limit: usize,
     ) -> StorageResult<Vec<GraphRelatedEntry>> {
         let connection = open_connection(&self.config)?;
         let mut results = Vec::new();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen_link_ids = std::collections::HashSet::new();
+        let mut seen_key_neighbors = std::collections::HashSet::new();
 
+        let active_filter = if include_inactive {
+            ""
+        } else {
+            "AND al.invalidated_at IS NULL AND d.object_status = 'active'"
+        };
+        let archive_sql = format!(
+            "SELECT al.archive_link_id,
+                    CASE WHEN al.source_object_id = ?1 THEN 'outgoing' ELSE 'incoming' END AS direction,
+                    d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
+                    d.title, d.body_text,
+                    al.link_type, al.predicate, al.confidence_score, al.rationale,
+                    al.valid_from, al.valid_to, al.invalidated_at
+             FROM oa_archive_link al
+             JOIN oa_derived_object d
+               ON d.derived_object_id = CASE
+                    WHEN al.source_object_id = ?1 THEN al.target_object_id
+                    ELSE al.source_object_id
+                  END
+             WHERE (al.source_object_id = ?1 OR al.target_object_id = ?1)
+               {active_filter}
+             ORDER BY al.created_at DESC, al.archive_link_id ASC
+             LIMIT ?2"
+        );
         let mut archive_stmt = connection
-            .prepare(
-                "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.title, d.body_text,
-                        al.link_type, al.confidence_score, al.rationale
-                 FROM oa_archive_link al
-                 JOIN oa_derived_object d
-                   ON d.derived_object_id = CASE
-                        WHEN al.source_object_id = ?1 THEN al.target_object_id
-                        ELSE al.source_object_id
-                      END
-                 WHERE (al.source_object_id = ?1 OR al.target_object_id = ?1)
-                   AND d.object_status = 'active'
-                 ORDER BY d.derived_object_id ASC
-                 LIMIT ?2",
-            )
+            .prepare(&archive_sql)
             .map_err(|source| db_err(&self.config, source))?;
 
         let archive_rows = archive_stmt
             .query_map(params![derived_object_id, limit as i64], |row| {
+                let archive_link_id: String = row.get(0)?;
+                let dir_str: String = row.get(1)?;
+                let direction = if dir_str == "outgoing" {
+                    LinkDirection::Outgoing
+                } else {
+                    LinkDirection::Incoming
+                };
                 Ok(GraphRelatedEntry {
-                    derived_object_id: row.get(0)?,
-                    artifact_id: row.get(1)?,
-                    derived_object_type: parse_derived_object_type(row.get(2)?)?,
-                    title: row.get(3)?,
-                    body_text: row.get(4)?,
+                    archive_link_id: Some(archive_link_id),
+                    direction: Some(direction),
+                    derived_object_id: row.get(2)?,
+                    artifact_id: row.get(3)?,
+                    derived_object_type: parse_derived_object_type(row.get(4)?)?,
+                    object_status: parse_object_status(row.get(5)?)?,
+                    title: row.get(6)?,
+                    body_text: row.get(7)?,
                     relation_kind: "archive_link".to_string(),
-                    link_type: row.get(5)?,
-                    confidence_score: row.get(6)?,
-                    rationale: row.get(7)?,
+                    link_type: Some(parse_archive_link_type(row.get(8)?)?),
+                    predicate: row.get(9)?,
+                    confidence_score: row.get(10)?,
+                    rationale: row.get(11)?,
+                    valid_from: row.get(12)?,
+                    valid_to: row.get(13)?,
+                    invalidated_at: row.get(14)?,
                 })
             })
             .map_err(|source| db_err(&self.config, source))?;
         for row in archive_rows {
             let entry = row.map_err(|source| db_err(&self.config, source))?;
-            if seen.insert(entry.derived_object_id.clone()) {
-                results.push(entry);
+            if let Some(link_id) = entry.archive_link_id.as_ref() {
+                if seen_link_ids.insert(link_id.clone()) {
+                    seen_key_neighbors.insert(entry.derived_object_id.clone());
+                    results.push(entry);
+                }
             }
         }
 
         let remaining = limit.saturating_sub(results.len());
         if remaining > 0 {
+            let mut sql_params: Vec<String> = vec![derived_object_id.to_string()];
+            let exclude_clause = if seen_key_neighbors.is_empty() {
+                String::new()
+            } else {
+                let mut seen_sorted: Vec<&String> = seen_key_neighbors.iter().collect();
+                seen_sorted.sort();
+                let placeholders = std::iter::repeat_n("?", seen_sorted.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                for id in seen_sorted {
+                    sql_params.push(id.clone());
+                }
+                format!("AND d.derived_object_id NOT IN ({placeholders})")
+            };
+            sql_params.push(remaining.to_string());
+            let sql = format!(
+                "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
+                        d.title, d.body_text
+                 FROM oa_derived_object source
+                 JOIN oa_derived_object d
+                   ON d.candidate_key = source.candidate_key
+                  AND d.derived_object_id <> source.derived_object_id
+                 WHERE source.derived_object_id = ?1
+                   AND COALESCE(source.candidate_key, '') <> ''
+                   AND d.object_status = 'active'
+                   {exclude_clause}
+                 ORDER BY d.derived_object_id ASC
+                 LIMIT ?"
+            );
             let mut candidate_stmt = connection
-                .prepare(
-                    "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.title, d.body_text
-                     FROM oa_derived_object source
-                     JOIN oa_derived_object d
-                       ON d.candidate_key = source.candidate_key
-                      AND d.derived_object_id <> source.derived_object_id
-                     WHERE source.derived_object_id = ?1
-                       AND COALESCE(source.candidate_key, '') <> ''
-                       AND d.object_status = 'active'
-                     ORDER BY d.derived_object_id ASC
-                     LIMIT ?2",
-                )
+                .prepare(&sql)
                 .map_err(|source| db_err(&self.config, source))?;
             let candidate_rows = candidate_stmt
-                .query_map(params![derived_object_id, remaining as i64], |row| {
+                .query_map(params_from_iter(sql_params.iter()), |row| {
                     Ok(GraphRelatedEntry {
+                        archive_link_id: None,
+                        direction: None,
                         derived_object_id: row.get(0)?,
                         artifact_id: row.get(1)?,
                         derived_object_type: parse_derived_object_type(row.get(2)?)?,
-                        title: row.get(3)?,
-                        body_text: row.get(4)?,
+                        object_status: parse_object_status(row.get(3)?)?,
+                        title: row.get(4)?,
+                        body_text: row.get(5)?,
                         relation_kind: "shared_candidate_key".to_string(),
                         link_type: None,
+                        predicate: None,
                         confidence_score: None,
                         rationale: None,
+                        valid_from: None,
+                        valid_to: None,
+                        invalidated_at: None,
                     })
                 })
                 .map_err(|source| db_err(&self.config, source))?;
             for row in candidate_rows {
                 let entry = row.map_err(|source| db_err(&self.config, source))?;
-                if seen.insert(entry.derived_object_id.clone()) {
+                if seen_key_neighbors.insert(entry.derived_object_id.clone()) {
                     results.push(entry);
                     if results.len() >= limit {
                         break;
@@ -886,30 +983,92 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT derived_object_id, artifact_id, derived_object_type, title, body_text, candidate_key, confidence_score
-             FROM oa_derived_object
-             WHERE object_status = 'active'
-               AND derived_object_id IN ({placeholders})
-             ORDER BY derived_object_id ASC"
+            "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                    d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
+                    d.created_at, d.valid_from, d.valid_to,
+                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+             FROM oa_derived_object d
+             LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+             WHERE d.object_status = 'active'
+               AND d.derived_object_id IN ({placeholders})
+             ORDER BY d.derived_object_id ASC"
         );
         let mut stmt = connection
             .prepare(&sql)
             .map_err(|source| db_err(&self.config, source))?;
         let rows = stmt
             .query_map(params_from_iter(derived_object_ids.iter()), |row| {
-                Ok(DerivedObjectSearchResult {
-                    derived_object_id: row.get(0)?,
-                    artifact_id: row.get(1)?,
-                    derived_object_type: parse_derived_object_type(row.get(2)?)?,
-                    title: row.get(3)?,
-                    body_text: row.get(4)?,
-                    candidate_key: row.get(5)?,
-                    confidence_score: row.get(6)?,
-                    score: None,
-                })
+                map_derived_object_search_row(row, None, None)
             })
             .map_err(|source| db_err(&self.config, source))?;
         rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|source| db_err(&self.config, source))
+    }
+
+    fn load_active_objects_by_ids_for_artifact(
+        &self,
+        derived_object_ids: &[String],
+        artifact_id: &str,
+    ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
+        if derived_object_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = open_connection(&self.config)?;
+        let placeholders = std::iter::repeat_n("?", derived_object_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut values: Vec<String> = derived_object_ids.to_vec();
+        values.push(artifact_id.to_string());
+        values.push(artifact_id.to_string());
+        let sql = format!(
+            "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                    d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
+                    d.created_at, d.valid_from, d.valid_to,
+                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+             FROM oa_derived_object d
+             LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+             WHERE d.object_status = 'active'
+               AND d.derived_object_id IN ({placeholders})
+               AND (
+                   d.artifact_id = ?
+                   OR EXISTS (
+                       SELECT 1 FROM oa_object_support s
+                       WHERE s.derived_object_id = d.derived_object_id
+                         AND s.artifact_id = ?
+                   )
+               )
+             ORDER BY d.derived_object_id ASC"
+        );
+        let mut stmt = connection
+            .prepare(&sql)
+            .map_err(|source| db_err(&self.config, source))?;
+        let rows = stmt
+            .query_map(params_from_iter(values.iter()), |row| {
+                map_derived_object_search_row(row, None, None)
+            })
+            .map_err(|source| db_err(&self.config, source))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|source| db_err(&self.config, source))
+    }
+
+    fn load_object_by_id(
+        &self,
+        derived_object_id: &str,
+    ) -> StorageResult<Option<DerivedObjectSearchResult>> {
+        let connection = open_connection(&self.config)?;
+        connection
+            .query_row(
+                "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                        d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
+                        d.created_at, d.valid_from, d.valid_to,
+                        COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                 FROM oa_derived_object d
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+                 WHERE d.derived_object_id = ?1",
+                [derived_object_id],
+                |row| map_derived_object_search_row(row, None, None),
+            )
+            .optional()
             .map_err(|source| db_err(&self.config, source))
     }
 }
@@ -917,10 +1076,11 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
 impl CrossArtifactReadStore for SqliteRetrievalReadStore {
     fn find_related_by_candidate_keys(
         &self,
-        artifact_id: &str,
+        exclude_artifact_id: Option<&str>,
+        exclude_object_id: Option<&str>,
         candidate_keys: &[String],
         limit: usize,
-    ) -> StorageResult<Vec<RelatedDerivedObject>> {
+    ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
         if candidate_keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -928,33 +1088,95 @@ impl CrossArtifactReadStore for SqliteRetrievalReadStore {
         let placeholders = std::iter::repeat_n("?", candidate_keys.len())
             .collect::<Vec<_>>()
             .join(", ");
-        let sql = format!(
-            "SELECT derived_object_id, artifact_id, derived_object_type, title, body_text, candidate_key, confidence_score
-             FROM oa_derived_object
-             WHERE object_status = 'active'
-               AND artifact_id <> ?
-               AND candidate_key IN ({placeholders})
-             ORDER BY candidate_key ASC, derived_object_id ASC
-             LIMIT ?"
-        );
-        let mut params = Vec::with_capacity(candidate_keys.len() + 2);
-        params.push(artifact_id.to_string());
-        params.extend(candidate_keys.iter().cloned());
-        params.push(limit.to_string());
+
+        let (sql, params): (String, Vec<String>) = if let Some(excluded_art) = exclude_artifact_id {
+            // Cross-artifact discovery: episodic rows match other artifacts directly,
+            // while global canonical objects (artifact_id IS NULL) traverse `oa_object_support`
+            // to surface *other* supporting artifacts instead of self-echoing with NULL artifact.
+            let mut values: Vec<String> = Vec::new();
+            values.extend(candidate_keys.iter().cloned());
+            values.push(excluded_art.to_string());
+            let obj_clause_1 = if let Some(obj_id) = exclude_object_id {
+                values.push(obj_id.to_string());
+                "AND d.derived_object_id <> ?"
+            } else {
+                ""
+            };
+            values.extend(candidate_keys.iter().cloned());
+            values.push(excluded_art.to_string());
+            let obj_clause_2 = if let Some(obj_id) = exclude_object_id {
+                values.push(obj_id.to_string());
+                "AND d.derived_object_id <> ?"
+            } else {
+                ""
+            };
+            values.push(limit.to_string());
+            let sql = format!(
+                "SELECT derived_object_id, artifact_id, derived_object_type, origin_kind,
+                        scope_type, title, body_text, candidate_key, confidence_score,
+                        created_at, valid_from, valid_to, source_timestamp
+                 FROM (
+                     SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                            d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
+                            d.created_at, d.valid_from, d.valid_to,
+                            COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                     FROM oa_derived_object d
+                     JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+                     WHERE d.object_status = 'active'
+                       AND d.candidate_key IN ({placeholders})
+                       AND d.artifact_id IS NOT NULL
+                       AND d.artifact_id <> ?
+                       {obj_clause_1}
+                     UNION ALL
+                     SELECT DISTINCT d.derived_object_id, s.artifact_id AS artifact_id, d.derived_object_type, d.origin_kind,
+                            d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
+                            d.created_at, d.valid_from, d.valid_to,
+                            COALESCE(sa.ended_at, sa.started_at, sa.created_at_source, sa.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                     FROM oa_derived_object d
+                     JOIN oa_object_support s ON s.derived_object_id = d.derived_object_id
+                     JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id
+                     WHERE d.object_status = 'active'
+                       AND d.candidate_key IN ({placeholders})
+                       AND d.artifact_id IS NULL
+                       AND s.artifact_id <> ?
+                       {obj_clause_2}
+                 ) related
+                 ORDER BY candidate_key ASC, derived_object_id ASC, artifact_id ASC
+                 LIMIT ?"
+            );
+            (sql, values)
+        } else {
+            let mut conditions = vec![
+                "d.object_status = 'active'".to_string(),
+                format!("d.candidate_key IN ({placeholders})"),
+            ];
+            let mut params: Vec<String> = candidate_keys.to_vec();
+            if let Some(object_id) = exclude_object_id {
+                conditions.push("d.derived_object_id <> ?".to_string());
+                params.push(object_id.to_string());
+            }
+            params.push(limit.to_string());
+            let sql = format!(
+                "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
+                        d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
+                        d.created_at, d.valid_from, d.valid_to,
+                        COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                 FROM oa_derived_object d
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+                 WHERE {}
+                 ORDER BY d.candidate_key ASC, d.derived_object_id ASC
+                 LIMIT ?",
+                conditions.join(" AND ")
+            );
+            (sql, params)
+        };
+
         let mut stmt = connection
             .prepare(&sql)
             .map_err(|source| db_err(&self.config, source))?;
         let rows = stmt
             .query_map(params_from_iter(params.iter()), |row| {
-                Ok(RelatedDerivedObject {
-                    derived_object_id: row.get(0)?,
-                    artifact_id: row.get(1)?,
-                    derived_object_type: parse_derived_object_type(row.get(2)?)?,
-                    title: row.get(3)?,
-                    body_text: row.get(4)?,
-                    candidate_key: row.get(5)?,
-                    confidence_score: row.get(6)?,
-                })
+                map_derived_object_search_row(row, None, None)
             })
             .map_err(|source| db_err(&self.config, source))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -963,11 +1185,12 @@ impl CrossArtifactReadStore for SqliteRetrievalReadStore {
 
     fn find_related_by_embedding(
         &self,
-        _artifact_id: &str,
+        _exclude_artifact_id: Option<&str>,
+        _exclude_object_id: Option<&str>,
         _derived_object_type: DerivedObjectType,
         _query_embedding: &[f32],
         _limit: usize,
-    ) -> StorageResult<Vec<RelatedDerivedObjectEmbeddingMatch>> {
+    ) -> StorageResult<Vec<DerivedObjectSearchResult>> {
         Err(StorageError::UnsupportedOperation {
             store: "sqlite",
             operation: "find_related_by_embedding without external vector provider",

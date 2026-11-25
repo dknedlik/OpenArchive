@@ -1,15 +1,15 @@
 use super::context::{ExtractionPolicy, WorkerContext};
 use super::embedding::process_embedding_job;
 use super::extract::{process_extract_job, process_extract_job_batch};
-use super::reconcile::{process_reconcile_job, process_reconcile_job_batch};
+use super::reconcile::{
+    process_object_reconcile_job, process_reconcile_job, process_reconcile_job_batch,
+};
 use crate::config::InferenceExecutionMode;
 use crate::processor::ProcessorError;
 use crate::storage::{ArtifactExtractionResult, ClaimedJob, EnrichmentJobLifecycleStore};
 
 pub(super) fn has_reconciliation_candidates(extraction_result: &ArtifactExtractionResult) -> bool {
-    !(extraction_result.memories.is_empty()
-        && extraction_result.entities.is_empty()
-        && extraction_result.relationships.is_empty())
+    !(extraction_result.memories.is_empty() && extraction_result.entities.is_empty())
 }
 
 pub(super) fn process_claimed_jobs(
@@ -113,10 +113,14 @@ pub(super) fn process_claimed_job(
             ctx,
             ctx.embedding_store.is_some() && ctx.embedding_provider.is_some(),
         ),
+        crate::storage::JobType::ObjectReconcile => {
+            process_object_reconcile_job(worker_id, &claimed_job, ctx)
+        }
         crate::storage::JobType::DerivedObjectEmbed => process_embedding_job(
             worker_id,
             &claimed_job,
             ctx.job_store,
+            ctx.lookup_store,
             ctx.embedding_store,
             ctx.embedding_provider,
         ),

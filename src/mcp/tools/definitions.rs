@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 
 use crate::app::artifact_detail;
+use crate::storage::{CANONICAL_ENTITY_TYPES, CANONICAL_MEMORY_TYPES};
 
 use super::{REVIEW_LIMIT_CAP, SEARCH_LIMIT_CAP};
 
@@ -14,8 +15,8 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "query": { "type": "string", "description": "Search query text." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT_CAP, "description": "Optional result limit; values above 50 are silently clamped." },
-                    "object_type": { "type": "string", "enum": ["summary", "classification", "memory", "relationship", "entity"], "description": "Filter results to a specific derived object type." },
-                    "source_type": { "type": "string", "enum": ["chatgpt_export", "claude_export", "grok_export", "gemini_takeout", "text_file", "markdown_file", "obsidian_vault"], "description": "Filter results to artifacts from a specific source." },
+                    "object_type": { "type": "string", "enum": ["summary", "memory", "entity"], "description": "Filter results to a specific derived object type." },
+                    "source_type": { "type": "string", "enum": ["chatgpt_export", "claude_export", "grok_export", "gemini_takeout", "text_file", "markdown_file", "obsidian_vault", "mcp_live"], "description": "Filter results to artifacts from a specific source." },
                     "tag": { "type": "string", "description": "Optional exact normalized imported note tag filter." },
                     "alias": { "type": "string", "description": "Optional exact imported note alias filter." },
                     "path_prefix": { "type": "string", "description": "Optional imported note path prefix filter." }
@@ -65,14 +66,14 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_objects",
-            "description": "Search derived objects (memories, entities, relationships, classifications) with structured filters. Uses lexical ranking by default and semantic ranking when embeddings are configured.",
+            "description": "Search derived objects (summaries, memories, canonical entities) with structured filters. Uses lexical ranking by default and semantic ranking when embeddings are configured.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Optional query text for lexical and semantic ranking on object title/body." },
-                    "object_type": { "type": "string", "enum": ["summary", "classification", "memory", "relationship", "entity"], "description": "Filter by derived object type." },
+                    "object_type": { "type": "string", "enum": ["summary", "memory", "entity"], "description": "Filter by derived object type." },
                     "candidate_key": { "type": "string", "description": "Exact match on the object's candidate key (entity key, memory key)." },
-                    "artifact_id": { "type": "string", "description": "Scope results to a single artifact." },
+                    "artifact_id": { "type": "string", "description": "Scope results to a single artifact (including canonical entities supported by that artifact)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT_CAP, "description": "Max results, default 20." }
                 },
                 "additionalProperties": false
@@ -80,32 +81,47 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "store_memory",
-            "description": "Store a memory from the current conversation into the archive brain. Use this to persist insights, preferences, facts, or decisions that should be available to future sessions.",
+            "description": "Store a memory from the current conversation into the archive brain. Works both standalone (creating/reusing a daily mcp_live session artifact) and attached to an existing artifact_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "Short title for the memory." },
                     "body_text": { "type": "string", "description": "Full memory content." },
-                    "memory_type": { "type": "string", "description": "Broad retrieval-oriented type, for example: personal_fact, preference, project_fact, ongoing_state, or reference." },
-                    "candidate_key": { "type": "string", "description": "Optional deduplication key for identifying related memories across artifacts." },
-                    "artifact_id": { "type": "string", "description": "The artifact this memory relates to." },
+                    "memory_type": {
+                        "type": "string",
+                        "enum": CANONICAL_MEMORY_TYPES,
+                        "description": "Canonical retrieval-oriented memory type."
+                    },
+                    "candidate_key": { "type": "string", "description": "Optional caller-supplied deduplication key; matching an active memory updates it in place." },
+                    "artifact_id": { "type": "string", "description": "Optional existing artifact this memory relates to. Omit for standalone live session memory." },
+                    "session_key": { "type": "string", "description": "Optional live session grouping key used when artifact_id is omitted." },
+                    "supersedes_object_id": { "type": "string", "description": "Optional active memory ID that this new memory explicitly supersedes." },
+                    "valid_from": { "type": "string", "description": "Optional ISO 8601 timestamp when this fact became true." },
+                    "valid_to": { "type": "string", "description": "Optional ISO 8601 timestamp when this fact stopped being true." },
                     "contributed_by": { "type": "string", "description": "Optional identifier for the contributing agent." }
                 },
-                "required": ["title", "body_text", "memory_type", "artifact_id"],
+                "required": ["title", "body_text", "memory_type"],
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "link_objects",
-            "description": "Declare a relationship between two derived objects in the archive. Use this when you discover that two objects are related (same entity, continuing memory, contradiction, etc).",
+            "description": "Declare a typed directed relationship between two derived objects in the archive.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "source_object_id": { "type": "string", "description": "ID of the source derived object." },
                     "target_object_id": { "type": "string", "description": "ID of the target derived object." },
-                    "link_type": { "type": "string", "enum": ["same_as", "continues", "contradicts", "same_topic", "refers_to"], "description": "Type of relationship." },
+                    "link_type": {
+                        "type": "string",
+                        "enum": ["supersedes", "contradicts", "supports", "refines", "about", "part_of", "depends_on", "related_to"],
+                        "description": "Canonical relationship type (epistemic or structural)."
+                    },
+                    "predicate": { "type": "string", "description": "Optional fine-grained predicate label (e.g. works_at, uses, decided_by)." },
                     "confidence_score": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Confidence in the link (0.0 to 1.0)." },
                     "rationale": { "type": "string", "description": "Why these objects are related." },
+                    "valid_from": { "type": "string", "description": "Optional ISO 8601 timestamp when this relationship became true." },
+                    "valid_to": { "type": "string", "description": "Optional ISO 8601 timestamp when this relationship ended." },
                     "contributed_by": { "type": "string", "description": "Optional identifier for the contributing agent." }
                 },
                 "required": ["source_object_id", "target_object_id", "link_type"],
@@ -118,7 +134,7 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "source_type": { "type": "string", "enum": ["chatgpt_export", "claude_export", "grok_export", "gemini_takeout", "text_file", "markdown_file", "obsidian_vault"], "description": "Filter to artifacts from a specific source." },
+                    "source_type": { "type": "string", "enum": ["chatgpt_export", "claude_export", "grok_export", "gemini_takeout", "text_file", "markdown_file", "obsidian_vault", "mcp_live"], "description": "Filter to artifacts from a specific source." },
                     "enrichment_status": { "type": "string", "enum": ["pending", "running", "completed", "partial", "failed"], "description": "Filter by enrichment status." },
                     "tag": { "type": "string", "description": "Optional exact normalized imported note tag filter." },
                     "alias": { "type": "string", "description": "Optional exact imported note alias filter." },
@@ -148,28 +164,33 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "store_entity",
-            "description": "Store a canonical entity (person, project, tool, concept, etc.) in the archive. Use this to persist entities discovered during conversation analysis.",
+            "description": "Store or update a global canonical entity (person, project, software, organization, etc.) in the archive. Preserves stable entity identity across updates.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": { "type": "string", "description": "Entity name/title." },
                     "body_text": { "type": "string", "description": "Description of the entity." },
-                    "entity_type": { "type": "string", "description": "Entity category, for example: person, project, tool, concept, organization, location." },
-                    "artifact_id": { "type": "string", "description": "The artifact this entity relates to." },
-                    "candidate_key": { "type": "string", "description": "Optional deduplication key for identifying this entity across artifacts." },
+                    "entity_type": {
+                        "type": "string",
+                        "enum": CANONICAL_ENTITY_TYPES,
+                        "description": "Canonical entity category."
+                    },
+                    "artifact_id": { "type": "string", "description": "Optional supporting artifact ID to associate with this canonical entity." },
+                    "candidate_key": { "type": "string", "description": "Optional canonical entity key override." },
                     "contributed_by": { "type": "string", "description": "Optional identifier for the contributing agent." }
                 },
-                "required": ["title", "body_text", "entity_type", "artifact_id"],
+                "required": ["title", "body_text", "entity_type"],
                 "additionalProperties": false
             }
         }),
         json!({
             "name": "get_related",
-            "description": "Find derived objects connected to a given object via archive links or shared candidate keys. Returns 1-hop graph neighbors.",
+            "description": "Find derived objects connected to a given object via directed archive links or shared candidate keys. Returns 1-hop graph neighbors with edge direction, predicate, and validity metadata.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "derived_object_id": { "type": "string", "description": "ID of the derived object to find relations for." },
+                    "include_inactive": { "type": "boolean", "description": "When true, include invalidated links and superseded/rejected neighbor objects (useful for revision history). Defaults to false." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results, default 20." }
                 },
                 "required": ["derived_object_id"],
@@ -183,7 +204,7 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "keyword": { "type": "string", "description": "Optional keyword to filter artifacts by title (full-text search)." },
-                    "source_type": { "type": "string", "enum": ["chatgpt_export", "claude_export", "grok_export", "gemini_takeout", "text_file", "markdown_file", "obsidian_vault"], "description": "Filter to artifacts from a specific source." },
+                    "source_type": { "type": "string", "enum": ["chatgpt_export", "claude_export", "grok_export", "gemini_takeout", "text_file", "markdown_file", "obsidian_vault", "mcp_live"], "description": "Filter to artifacts from a specific source." },
                     "tag": { "type": "string", "description": "Optional exact normalized imported note tag filter." },
                     "path_prefix": { "type": "string", "description": "Optional imported note path prefix filter." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Max results, default 20." },

@@ -290,3 +290,24 @@ pub(super) fn parse_artifact_link_type(
     use crate::storage::types::ArtifactLinkType;
     ArtifactLinkType::parse(&value).ok_or_else(|| invalid_enum("artifact_link_type", value))
 }
+
+pub(super) fn parse_archive_link_type(
+    value: String,
+) -> rusqlite::Result<crate::storage::types::ArchiveLinkType> {
+    use crate::storage::types::ArchiveLinkType;
+    ArchiveLinkType::parse(&value).ok_or_else(|| invalid_enum("archive_link_type", value))
+}
+
+pub(super) fn parse_origin_kind(
+    value: String,
+) -> rusqlite::Result<crate::storage::types::OriginKind> {
+    use crate::storage::types::OriginKind;
+    OriginKind::parse(&value).ok_or_else(|| invalid_enum("origin_kind", value))
+}
+
+pub(super) fn parse_object_status(
+    value: String,
+) -> rusqlite::Result<crate::storage::types::ObjectStatus> {
+    use crate::storage::types::ObjectStatus;
+    ObjectStatus::parse(&value).ok_or_else(|| invalid_enum("object_status", value))
+}
