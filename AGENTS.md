@@ -75,6 +75,8 @@ architectural constraints described below.
 - [`docs/architecture.md`](docs/architecture.md): system shape and boundaries
 - [`docs/domain-model.md`](docs/domain-model.md): canonical archive and derived
   object model
+- [`docs/v2-refactor-plan.md`](docs/v2-refactor-plan.md): active phased refactor
+  plan, locked data-model invariants, and backend parity matrix
 - [`docs/engineering-rules.md`](docs/engineering-rules.md): implementation
   constraints and coding rules
 - [`src/bootstrap.rs`](src/bootstrap.rs): provider assembly

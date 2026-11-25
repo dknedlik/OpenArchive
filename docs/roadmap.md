@@ -1,5 +1,9 @@
 # OpenArchive Roadmap
 
+> **Active Refactor Tracker**: See [docs/v2-refactor-plan.md](v2-refactor-plan.md)
+> for the current phased plan, locked data-model invariants, and SQLite /
+> Postgres / Oracle ADB 26ai parity matrix.
+
 ## V1 Completed
 
 OpenArchive V1 proved the core local-first system shape and made it usable:
