@@ -56,6 +56,10 @@ enum Command {
     Serve,
     /// Drain job queue and exit when empty
     Enrich(EnrichArgs),
+    /// Run MCP stdio server
+    Mcp,
+    /// Print MCP server configuration for manual client setup
+    McpConfig,
 }
 
 #[derive(Args)]
@@ -94,6 +98,8 @@ fn main() -> Result<(), anyhow::Error> {
         Command::Doctor => cli::doctor::doctor_command(),
         Command::Serve => serve(),
         Command::Enrich(args) => enrich_command(args),
+        Command::Mcp => mcp_command(),
+        Command::McpConfig => mcp_config_command(),
     }
 }
 
@@ -244,6 +250,35 @@ fn serve() -> Result<(), anyhow::Error> {
     }
 
     log::info!("Shutdown complete");
+    Ok(())
+}
+
+fn mcp_command() -> Result<(), anyhow::Error> {
+    env_logger::init();
+    let runtime = cli::load_local_runtime(false)?;
+    if runtime.services.app.search.is_none()
+        || runtime.services.app.artifact_detail.is_none()
+        || runtime.services.app.context_pack.is_none()
+    {
+        anyhow::bail!(
+            "configured provider does not support MCP retrieval tools; use sqlite or postgres"
+        );
+    }
+    open_archive::mcp::run_stdio_server(runtime.services.app).context("MCP server error")?;
+    Ok(())
+}
+
+fn mcp_config_command() -> Result<(), anyhow::Error> {
+    let binary_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "open_archive".to_string());
+
+    println!("MCP server settings for open_archive:");
+    println!("  command: {}", binary_path);
+    println!("  args:    [\"mcp\"]");
+    println!();
+    println!("No API keys or environment variables required.");
+    println!("Paste into your client's MCP server configuration.");
     Ok(())
 }
 

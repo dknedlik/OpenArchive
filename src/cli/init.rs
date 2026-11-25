@@ -105,6 +105,13 @@ pub(crate) fn init_command(args: InitArgs) -> anyhow::Result<()> {
         &mut failures,
     );
 
+    // Step 14: Register with MCP clients (Claude Desktop, etc.)
+    // Get binary path for MCP registration
+    let binary_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "open_archive".to_string());
+    crate::cli::mcp_registration::register_all_mcp_clients(&binary_path);
+
     if failures == 0 {
         println!("\nReady. Try: open_archive import auto <path>");
         Ok(())
@@ -666,6 +673,12 @@ fn init_non_interactive(
         &migration_result.map_err(anyhow::Error::new),
         &mut failures,
     );
+
+    // Register with MCP clients (Claude Desktop, etc.)
+    let binary_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "open_archive".to_string());
+    crate::cli::mcp_registration::register_all_mcp_clients(&binary_path);
 
     if failures == 0 {
         println!("\nReady. Try: open_archive import auto <path>");

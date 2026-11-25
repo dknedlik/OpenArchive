@@ -155,11 +155,48 @@ pub(crate) fn doctor_command() -> anyhow::Result<()> {
         &mut failures,
     );
 
+    // mcp_server check (optional - never fails)
+    check_mcp_server_status();
+
     if failures == 0 {
         println!("doctor=ok");
         Ok(())
     } else {
         Err(anyhow::anyhow!("doctor found {failures} issue(s)"))
+    }
+}
+
+/// Check MCP server registration status.
+/// This check is optional - it prints [ok], [warn], or [skip] but never fails.
+fn check_mcp_server_status() {
+    use crate::cli::mcp_registration::{check_mcp_registration_status, McpRegistrationStatus};
+
+    match std::env::current_exe() {
+        Ok(path) => {
+            if path.exists() {
+                for (client, status) in check_mcp_registration_status() {
+                    match status {
+                        McpRegistrationStatus::Registered => {
+                            println!("[ok] mcp_server ({client}): registered");
+                        }
+                        McpRegistrationStatus::NotRegistered => {
+                            println!("[warn] mcp_server ({client}): not registered — run 'open_archive init'");
+                        }
+                        McpRegistrationStatus::NotInstalled => {
+                            println!("[skip] mcp_server ({client}): client not installed");
+                        }
+                        McpRegistrationStatus::Error(err) => {
+                            println!("[warn] mcp_server ({client}): {err}");
+                        }
+                    }
+                }
+            } else {
+                println!("[warn] mcp_server: binary path does not exist");
+            }
+        }
+        Err(err) => {
+            println!("[warn] mcp_server: could not determine binary path ({err})");
+        }
     }
 }
 

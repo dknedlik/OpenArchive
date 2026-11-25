@@ -1,6 +1,7 @@
 pub mod doctor;
 pub mod import;
 pub mod init;
+pub mod mcp_registration;
 pub mod query;
 pub mod status;
 
