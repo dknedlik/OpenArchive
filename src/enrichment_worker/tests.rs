@@ -62,6 +62,7 @@ fn sample_match(
         valid_from: None,
         valid_to: None,
         source_timestamp: None,
+        support_count: 0,
         score: similarity_score,
         similarity_score,
     }

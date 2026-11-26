@@ -89,10 +89,11 @@ MCP clients can read and write memory across sessions without requiring a pre-ex
 
 ## Retrieval-Facing Projections
 
-The archive exposes unified retrieval contracts over SQLite (+ Qdrant), Postgres (+ pgvector or Qdrant), and upcoming Oracle ADB 26ai:
+The archive exposes unified retrieval contracts over SQLite (+ Qdrant), Postgres (+ pgvector or Qdrant), and Oracle ADB 26ai (+ native `VECTOR` or Qdrant):
 
-- archive search (`search_archive`)
+- archive search (`search_archive`) with recency-aware ranking and semantic fallback
 - artifact detail and compact context packs (`get_artifact`, `get_context_pack`) backed by a single `ArtifactDetailReadStore`
-- derived-object lexical + semantic search (`search_objects`) including global entities and summary classification tags
+- derived-object lexical + semantic search (`search_objects`) including global entities, summary classification tags, distinct `support_count` corroboration, and recency/origin/validity-aware ranking
+- subject-centric cross-artifact context (`get_entity_context`, `get_topic_context`) combining canonical entities, `oa_object_support` supporting artifacts, and 1-hop typed `ArchiveLink` neighborhoods
 - chronological timelines (`get_timeline`)
 - directed multi-edge graph traversal (`get_related`, with optional `include_inactive` for supersession/invalidation history)

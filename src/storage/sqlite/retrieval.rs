@@ -6,7 +6,7 @@ use crate::storage::retrieval_read_store::{
     ArtifactDetailReadStore, ArtifactDetailRecord, ArtifactDetailSegment, ArtifactDetailView,
     CrossArtifactReadStore, DerivedObjectLookupStore, DerivedObjectSearchResult,
     DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, SearchCandidateKind,
-    SearchFilters,
+    SearchFilters, SupportingArtifactSummary,
 };
 use crate::storage::types::{
     ClassificationTag, DerivedObjectType, LinkDirection, RetrievalIntent, RetrievedContextItem,
@@ -717,12 +717,98 @@ fn map_derived_object_search_row(
         valid_from: row.get(10)?,
         valid_to: row.get(11)?,
         source_timestamp: row.get(12)?,
+        support_count: row.get::<_, i64>(13)?.max(0) as usize,
         score,
         similarity_score,
     })
 }
 
 impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
+    fn load_object_by_id(&self, id: &str) -> StorageResult<Option<DerivedObjectSearchResult>> {
+        <Self as DerivedObjectLookupStore>::load_object_by_id(self, id)
+    }
+    fn load_supporting_artifacts(
+        &self,
+        ids: &[String],
+        limit: usize,
+    ) -> StorageResult<Vec<SupportingArtifactSummary>> {
+        if ids.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut unique = ids.to_vec();
+        unique.sort();
+        unique.dedup();
+        let conn = open_connection(&self.config)?;
+        let mut grouped: std::collections::BTreeMap<String, SupportingArtifactSummary> =
+            std::collections::BTreeMap::new();
+        for chunk in unique.chunks(500) {
+            let marks = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql=format!("SELECT derived_object_id,artifact_id,title,source_type,source_conversation_key,started_at,ended_at,captured_at FROM (SELECT s.derived_object_id,a.artifact_id,a.title,a.source_type,a.source_conversation_key,a.started_at,a.ended_at,a.captured_at FROM oa_object_support s JOIN oa_artifact a ON a.artifact_id=s.artifact_id WHERE s.derived_object_id IN ({marks}) UNION SELECT d.derived_object_id,a.artifact_id,a.title,a.source_type,a.source_conversation_key,a.started_at,a.ended_at,a.captured_at FROM oa_derived_object d JOIN oa_artifact a ON a.artifact_id=d.artifact_id WHERE d.derived_object_id IN ({marks}) AND d.artifact_id IS NOT NULL)");
+            let vals = chunk.iter().chain(chunk).cloned().collect::<Vec<_>>();
+            let mut stmt = conn.prepare(&sql).map_err(|e| db_err(&self.config, e))?;
+            let rows = stmt
+                .query_map(params_from_iter(vals.iter()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
+                })
+                .map_err(|e| db_err(&self.config, e))?;
+            for row in rows {
+                let (oid, aid, title, st, path, start, end, captured) =
+                    row.map_err(|e| db_err(&self.config, e))?;
+                let source_type =
+                    crate::storage::types::SourceType::parse(&st).ok_or_else(|| {
+                        StorageError::InvalidSourceType {
+                            artifact_id: aid.clone(),
+                            value: st,
+                        }
+                    })?;
+                let entry =
+                    grouped
+                        .entry(aid.clone())
+                        .or_insert_with(|| SupportingArtifactSummary {
+                            artifact_id: aid,
+                            title,
+                            source_type,
+                            note_path: path,
+                            started_at: start,
+                            ended_at: end,
+                            captured_at: captured,
+                            supporting_object_ids: vec![],
+                        });
+                entry.supporting_object_ids.push(oid);
+            }
+        }
+        let mut out = grouped.into_values().collect::<Vec<_>>();
+        for a in &mut out {
+            a.supporting_object_ids.sort();
+            a.supporting_object_ids.dedup()
+        }
+        out.sort_by(|a, b| {
+            b.ended_at
+                .as_ref()
+                .or(b.started_at.as_ref())
+                .or(b.captured_at.as_ref())
+                .cmp(
+                    &a.ended_at
+                        .as_ref()
+                        .or(a.started_at.as_ref())
+                        .or(a.captured_at.as_ref()),
+                )
+                .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
     fn search_objects(
         &self,
         filters: &ObjectSearchFilters,
@@ -786,7 +872,8 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
             "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                     d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                     d.created_at, d.valid_from, d.valid_to,
-                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
                     {rank_select}
              FROM {from_clause}
              WHERE {where_clause}
@@ -802,7 +889,7 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
             .map_err(|source| db_err(&self.config, source))?;
         let rows = stmt
             .query_map(params_from_iter(values.iter()), |row| {
-                let bm25: Option<f64> = row.get(13)?;
+                let bm25: Option<f64> = row.get(14)?;
                 map_derived_object_search_row(row, bm25.map(|value| (-value) as f32), None)
             })
             .map_err(|source| db_err(&self.config, source))?;
@@ -986,7 +1073,8 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
             "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                     d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                     d.created_at, d.valid_from, d.valid_to,
-                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.object_status = 'active'
@@ -1024,7 +1112,8 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
             "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                     d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                     d.created_at, d.valid_from, d.valid_to,
-                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                    COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.object_status = 'active'
@@ -1061,7 +1150,8 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
                 "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                         d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                         d.created_at, d.valid_from, d.valid_to,
-                        COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                        COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
+                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
                  FROM oa_derived_object d
                  LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE d.derived_object_id = ?1",
@@ -1114,12 +1204,13 @@ impl CrossArtifactReadStore for SqliteRetrievalReadStore {
             let sql = format!(
                 "SELECT derived_object_id, artifact_id, derived_object_type, origin_kind,
                         scope_type, title, body_text, candidate_key, confidence_score,
-                        created_at, valid_from, valid_to, source_timestamp
+                        created_at, valid_from, valid_to, source_timestamp, support_count
                  FROM (
                      SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                             d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                             d.created_at, d.valid_from, d.valid_to,
-                            COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                            COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
+                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
                      FROM oa_derived_object d
                      JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                      WHERE d.object_status = 'active'
@@ -1131,7 +1222,8 @@ impl CrossArtifactReadStore for SqliteRetrievalReadStore {
                      SELECT DISTINCT d.derived_object_id, s.artifact_id AS artifact_id, d.derived_object_type, d.origin_kind,
                             d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                             d.created_at, d.valid_from, d.valid_to,
-                            COALESCE(sa.ended_at, sa.started_at, sa.created_at_source, sa.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                            COALESCE(sa.ended_at, sa.started_at, sa.created_at_source, sa.captured_at, d.valid_from, d.created_at) AS source_timestamp,
+                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
                      FROM oa_derived_object d
                      JOIN oa_object_support s ON s.derived_object_id = d.derived_object_id
                      JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id
@@ -1160,7 +1252,8 @@ impl CrossArtifactReadStore for SqliteRetrievalReadStore {
                 "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                         d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                         d.created_at, d.valid_from, d.valid_to,
-                        COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp
+                        COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
+                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
                  FROM oa_derived_object d
                  LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE {}

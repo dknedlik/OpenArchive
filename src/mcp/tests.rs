@@ -25,6 +25,10 @@ fn test_app_with_object_search(
     )));
     let context_pack = Some(ContextPackService::new(Arc::new(MockContextPackStore)));
     let object_search = Some(crate::app::search::ObjectSearchService::new(
+        object_search_store.clone(),
+        None,
+    ));
+    let subject_context = Some(crate::app::subject_context::SubjectContextService::new(
         object_search_store,
         None,
     ));
@@ -45,9 +49,29 @@ fn test_app_with_object_search(
         artifact_detail,
         context_pack,
         object_search,
+        subject_context,
         review,
         writeback,
     }
+}
+
+#[test]
+fn subject_context_tools_validate_inputs_and_return_not_found() {
+    let app = test_app();
+    let listed = call_tool(&app, json!({"name":"tools/list"}));
+    let _ = listed;
+    let missing = call_tool(&app, json!({"name":"get_entity_context","arguments":{}}));
+    assert_eq!(missing["isError"], true);
+    let not_found = call_tool(
+        &app,
+        json!({"name":"get_entity_context","arguments":{"derived_object_id":"missing"}}),
+    );
+    assert_eq!(not_found["structuredContent"]["found"], false);
+    let blank = call_tool(
+        &app,
+        json!({"name":"get_topic_context","arguments":{"topic":"  "}}),
+    );
+    assert_eq!(blank["isError"], true);
 }
 
 #[test]
@@ -967,5 +991,243 @@ fn get_related_response_is_bounded_for_large_body_text() {
         serialized.len() < 64 * 1024,
         "get_related response should stay small, got {} bytes",
         serialized.len()
+    );
+}
+
+#[test]
+fn tools_list_includes_subject_context_tools_and_handles_structured_responses() {
+    let defs = super::tools::tool_definitions();
+    let names: Vec<&str> = defs
+        .iter()
+        .filter_map(|def| def.get("name").and_then(Value::as_str))
+        .collect();
+    assert!(names.contains(&"get_entity_context"));
+    assert!(names.contains(&"get_topic_context"));
+    let entity_def = defs
+        .iter()
+        .find(|def| def["name"] == "get_entity_context")
+        .unwrap();
+    assert_eq!(
+        entity_def["inputSchema"]["anyOf"],
+        json!([
+            {"required": ["derived_object_id"]},
+            {"required": ["entity_key"]},
+            {"required": ["query"]}
+        ])
+    );
+
+    struct SubjectContextMockStore;
+    impl crate::storage::DerivedObjectSearchStore for SubjectContextMockStore {
+        fn search_objects(
+            &self,
+            filters: &crate::storage::ObjectSearchFilters,
+            _limit: usize,
+        ) -> crate::error::StorageResult<Vec<crate::storage::DerivedObjectSearchResult>> {
+            let kind = filters
+                .object_type
+                .unwrap_or(crate::storage::DerivedObjectType::Entity);
+            let primary = crate::storage::DerivedObjectSearchResult {
+                derived_object_id: format!("obj-{}", kind.as_str()),
+                artifact_id: if kind == crate::storage::DerivedObjectType::Entity {
+                    None
+                } else {
+                    Some("art-1".to_string())
+                },
+                derived_object_type: kind,
+                origin_kind: crate::storage::OriginKind::Inferred,
+                scope_type: if kind == crate::storage::DerivedObjectType::Entity {
+                    crate::storage::ScopeType::Global
+                } else {
+                    crate::storage::ScopeType::Artifact
+                },
+                title: Some("Rust".to_string()),
+                body_text: Some("界".repeat(2000)),
+                candidate_key: Some("entity:technology:rust".to_string()),
+                confidence_score: Some(0.95),
+                created_at: None,
+                valid_from: None,
+                valid_to: None,
+                source_timestamp: None,
+                support_count: 2,
+                score: Some(1.0),
+                similarity_score: None,
+            };
+            let mut results = vec![primary.clone()];
+            if filters.query.as_deref() == Some("Rust entities") {
+                results.push(crate::storage::DerivedObjectSearchResult {
+                    derived_object_id: "obj-entity-2".to_string(),
+                    ..primary
+                });
+            }
+            Ok(results)
+        }
+
+        fn search_objects_by_embedding(
+            &self,
+            _filters: &crate::storage::ObjectSearchFilters,
+            _query_embedding: &[f32],
+            _limit: usize,
+        ) -> crate::error::StorageResult<Vec<crate::storage::DerivedObjectSearchResult>> {
+            Ok(Vec::new())
+        }
+
+        fn get_related_objects(
+            &self,
+            _derived_object_id: &str,
+            _include_inactive: bool,
+            _limit: usize,
+        ) -> crate::error::StorageResult<Vec<crate::storage::GraphRelatedEntry>> {
+            Ok(vec![crate::storage::GraphRelatedEntry {
+                archive_link_id: Some("link-1".to_string()),
+                direction: Some(crate::storage::LinkDirection::Incoming),
+                derived_object_id: "mem-long".to_string(),
+                artifact_id: Some("art-1".to_string()),
+                derived_object_type: crate::storage::DerivedObjectType::Memory,
+                object_status: crate::storage::ObjectStatus::Active,
+                title: Some("Long memory".to_string()),
+                body_text: Some("🦀".repeat(2000)),
+                relation_kind: "archive_link".to_string(),
+                link_type: Some(crate::storage::ArchiveLinkType::About),
+                predicate: Some("about".to_string()),
+                confidence_score: Some(0.9),
+                rationale: None,
+                valid_from: None,
+                valid_to: None,
+                invalidated_at: None,
+            }])
+        }
+
+        fn load_object_by_id(
+            &self,
+            id: &str,
+        ) -> crate::error::StorageResult<Option<crate::storage::DerivedObjectSearchResult>>
+        {
+            if id == "obj-entity" {
+                Ok(self
+                    .search_objects(
+                        &crate::storage::ObjectSearchFilters {
+                            object_type: Some(crate::storage::DerivedObjectType::Entity),
+                            ..Default::default()
+                        },
+                        1,
+                    )?
+                    .into_iter()
+                    .next())
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn load_supporting_artifacts(
+            &self,
+            _ids: &[String],
+            _limit: usize,
+        ) -> crate::error::StorageResult<Vec<crate::storage::SupportingArtifactSummary>> {
+            Ok(vec![crate::storage::SupportingArtifactSummary {
+                artifact_id: "art-1".to_string(),
+                title: Some("Rust Notes".to_string()),
+                source_type: crate::storage::SourceType::MarkdownFile,
+                note_path: Some("rust.md".to_string()),
+                started_at: None,
+                ended_at: None,
+                captured_at: Some("2026-01-01T00:00:00Z".to_string()),
+                supporting_object_ids: vec!["obj-entity".to_string()],
+            }])
+        }
+    }
+
+    let app = test_app_with_object_search(Arc::new(SubjectContextMockStore));
+
+    let assert_excerpts = |response: &Value, summary: &str, paths: &[&str]| {
+        let text = response["content"][0]["text"].as_str().unwrap();
+        let (heading, payload) = text.split_once('\n').unwrap();
+        assert!(heading.starts_with(summary), "{heading}");
+        let payload: Value = serde_json::from_str(payload).unwrap();
+        for path in paths {
+            let body = response["structuredContent"].pointer(path).unwrap();
+            assert_eq!(payload.pointer(path), Some(body));
+            let excerpt = body.as_str().unwrap();
+            assert_eq!(excerpt.chars().count(), 513);
+            assert!(excerpt.ends_with('…'));
+        }
+    };
+
+    let entity_resp = call_tool(
+        &app,
+        json!({
+            "name": "get_entity_context",
+            "arguments": { "derived_object_id": "obj-entity", "limit": 10 }
+        }),
+    );
+    assert_eq!(entity_resp["isError"], Value::Bool(false));
+    assert_eq!(entity_resp["structuredContent"]["found"], Value::Bool(true));
+    assert_eq!(
+        entity_resp["structuredContent"]["entity"]["derived_object_id"],
+        "obj-entity"
+    );
+    assert_eq!(
+        entity_resp["structuredContent"]["supporting_artifacts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_excerpts(
+        &entity_resp,
+        "Entity context for Rust",
+        &["/entity/body_text", "/memories/0/body_text"],
+    );
+
+    let entity_query = call_tool(
+        &app,
+        json!({
+            "name": "get_entity_context", "arguments": {"query": "Rust entities"}
+        }),
+    );
+    assert_excerpts(
+        &entity_query,
+        "Entity context for Rust",
+        &["/entity/body_text", "/alternate_entities/0/body_text"],
+    );
+
+    let topic_resp = call_tool(
+        &app,
+        json!({
+            "name": "get_topic_context",
+            "arguments": { "topic": "Rust", "limit": 10 }
+        }),
+    );
+    assert_eq!(topic_resp["isError"], Value::Bool(false));
+    assert_eq!(topic_resp["structuredContent"]["topic"], "Rust");
+    assert_eq!(
+        topic_resp["structuredContent"]["entities"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        topic_resp["structuredContent"]["memories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        topic_resp["structuredContent"]["links"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_excerpts(
+        &topic_resp,
+        "Topic context for Rust",
+        &[
+            "/entities/0/body_text",
+            "/memories/0/body_text",
+            "/summaries/0/body_text",
+            "/links/0/body_text",
+        ],
     );
 }

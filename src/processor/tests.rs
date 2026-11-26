@@ -7,23 +7,10 @@ use crate::storage::types::{
 use super::*;
 
 struct FixedInferenceClient {
-    text_response: String,
     json_response: String,
 }
 
 impl InferenceClient for FixedInferenceClient {
-    fn complete_text(
-        &self,
-        _model: &str,
-        _system_prompt: &str,
-        _user_prompt: &str,
-    ) -> Result<InferenceResult, ProcessorError> {
-        Ok(InferenceResult {
-            output_text: self.text_response.clone(),
-            usage: None,
-        })
-    }
-
     fn complete_json(
         &self,
         _model: &str,
@@ -40,27 +27,10 @@ impl InferenceClient for FixedInferenceClient {
 
 struct SequenceInferenceClient {
     responses: std::sync::Mutex<Vec<String>>,
+    calls: std::sync::atomic::AtomicUsize,
 }
 
 impl InferenceClient for SequenceInferenceClient {
-    fn complete_text(
-        &self,
-        _model: &str,
-        _system_prompt: &str,
-        _user_prompt: &str,
-    ) -> Result<InferenceResult, ProcessorError> {
-        let mut responses = self.responses.lock().expect("sequence lock");
-        if responses.is_empty() {
-            return Err(ProcessorError::Message {
-                message: "no more inference responses".to_string(),
-            });
-        }
-        Ok(InferenceResult {
-            output_text: responses.remove(0),
-            usage: None,
-        })
-    }
-
     fn complete_json(
         &self,
         _model: &str,
@@ -68,6 +38,7 @@ impl InferenceClient for SequenceInferenceClient {
         _user_prompt: &str,
         _schema: &serde_json::Value,
     ) -> Result<InferenceResult, ProcessorError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut responses = self.responses.lock().expect("sequence lock");
         if responses.is_empty() {
             return Err(ProcessorError::Message {
@@ -113,22 +84,6 @@ fn sample_input() -> ArtifactProcessorInput {
     }
 }
 
-fn sample_extraction_pipeline_stage1_notes() -> String {
-    "Summary
-Hardening worker failure behavior and the next milestone.
-
-Classifications
-- fix_failure_handling
-
-Memories
-- title: Task 12 uses hosted inference | body: The first real pipeline uses a hosted inference provider. | memory_type_hint: project_fact
-
-Entities
-
-Relationships"
-        .to_string()
-}
-
 fn sample_extraction_pipeline_stage2_response() -> String {
     serde_json::json!({
         "summary": {
@@ -157,9 +112,179 @@ fn sample_extraction_pipeline_stage2_response() -> String {
 }
 
 #[test]
+fn truncated_inference_output_is_terminal_for_queue_retries() {
+    let error = ProcessorError::TruncatedInferenceOutput {
+        provider: "test",
+        reason: "MAX_TOKENS".to_string(),
+        detail: String::new(),
+    };
+    assert!(!error.is_retryable());
+    assert!(error.compact_reason().contains("output hit token limit"));
+}
+
+struct BudgetRecordingClient {
+    outcomes: std::sync::Mutex<Vec<Result<String, ProcessorError>>>,
+    seen_budgets: std::sync::Mutex<Vec<Option<u32>>>,
+    seen_prompts: std::sync::Mutex<Vec<String>>,
+}
+
+impl InferenceClient for BudgetRecordingClient {
+    fn complete_json(
+        &self,
+        _model: &str,
+        _system_prompt: &str,
+        user_prompt: &str,
+        _schema: &serde_json::Value,
+    ) -> Result<InferenceResult, ProcessorError> {
+        self.seen_budgets.lock().unwrap().push(None);
+        self.seen_prompts
+            .lock()
+            .unwrap()
+            .push(user_prompt.to_string());
+        self.outcomes
+            .lock()
+            .unwrap()
+            .remove(0)
+            .map(|output_text| InferenceResult {
+                output_text,
+                usage: None,
+            })
+    }
+
+    fn complete_json_with_max_output_tokens_override(
+        &self,
+        _model: &str,
+        _system_prompt: &str,
+        user_prompt: &str,
+        _schema: &serde_json::Value,
+        max_output_tokens: u32,
+    ) -> Result<InferenceResult, ProcessorError> {
+        self.seen_budgets
+            .lock()
+            .unwrap()
+            .push(Some(max_output_tokens));
+        self.seen_prompts
+            .lock()
+            .unwrap()
+            .push(user_prompt.to_string());
+        self.outcomes
+            .lock()
+            .unwrap()
+            .remove(0)
+            .map(|output_text| InferenceResult {
+                output_text,
+                usage: None,
+            })
+    }
+}
+
+#[test]
+fn extraction_pipeline_escalates_budget_once_on_truncation() {
+    let client = Arc::new(BudgetRecordingClient {
+        outcomes: std::sync::Mutex::new(vec![
+            Err(ProcessorError::TruncatedInferenceOutput {
+                provider: "Gemini",
+                reason: "MAX_TOKENS".to_string(),
+                detail: " (max_output_tokens=4000)".to_string(),
+            }),
+            Ok(sample_extraction_pipeline_stage2_response()),
+        ]),
+        seen_budgets: std::sync::Mutex::new(Vec::new()),
+        seen_prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    let processor = ExtractionPipelineProcessor {
+        client: client.clone(),
+        model: "gemini-2.5-pro".to_string(),
+        max_output_tokens: Some(4000),
+        repair_max_output_tokens: Some(8000),
+        pipeline_name: "gemini_extraction_pipeline",
+        provider_name: "gemini",
+    };
+
+    let output = processor
+        .process(&sample_input())
+        .expect("escalated retry should succeed");
+    assert_eq!(output.memories.len(), 1);
+    assert_eq!(
+        *client.seen_budgets.lock().unwrap(),
+        vec![Some(4000), Some(8000)]
+    );
+    assert!(client.seen_prompts.lock().unwrap()[1].contains("output token limit"));
+}
+
+#[test]
+fn extraction_pipeline_fails_terminally_on_truncation_without_higher_repair_budget() {
+    let client = Arc::new(BudgetRecordingClient {
+        outcomes: std::sync::Mutex::new(vec![Err(ProcessorError::TruncatedInferenceOutput {
+            provider: "Anthropic",
+            reason: "max_tokens".to_string(),
+            detail: " (max_output_tokens=4000)".to_string(),
+        })]),
+        seen_budgets: std::sync::Mutex::new(Vec::new()),
+        seen_prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    let processor = ExtractionPipelineProcessor {
+        client: client.clone(),
+        model: "claude-sonnet-4".to_string(),
+        max_output_tokens: Some(4000),
+        repair_max_output_tokens: Some(4000),
+        pipeline_name: "anthropic_extraction_pipeline",
+        provider_name: "anthropic",
+    };
+
+    let err = processor
+        .process(&sample_input())
+        .expect_err("should not retry when repair budget is not higher");
+    assert!(matches!(
+        err,
+        ProcessorError::TruncatedInferenceOutput { .. }
+    ));
+    assert_eq!(*client.seen_budgets.lock().unwrap(), vec![Some(4000)]);
+}
+
+#[test]
+fn extraction_pipeline_fails_terminally_if_escalated_retry_also_truncates() {
+    let client = Arc::new(BudgetRecordingClient {
+        outcomes: std::sync::Mutex::new(vec![
+            Err(ProcessorError::TruncatedInferenceOutput {
+                provider: "Gemini",
+                reason: "MAX_TOKENS".to_string(),
+                detail: String::new(),
+            }),
+            Err(ProcessorError::TruncatedInferenceOutput {
+                provider: "Gemini",
+                reason: "MAX_TOKENS".to_string(),
+                detail: String::new(),
+            }),
+        ]),
+        seen_budgets: std::sync::Mutex::new(Vec::new()),
+        seen_prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    let processor = ExtractionPipelineProcessor {
+        client: client.clone(),
+        model: "gemini-2.5-pro".to_string(),
+        max_output_tokens: Some(4000),
+        repair_max_output_tokens: Some(8000),
+        pipeline_name: "gemini_extraction_pipeline",
+        provider_name: "gemini",
+    };
+
+    let err = processor
+        .process(&sample_input())
+        .expect_err("second truncation should fail terminally");
+    assert!(matches!(
+        err,
+        ProcessorError::TruncatedInferenceOutput { .. }
+    ));
+    assert_eq!(
+        *client.seen_budgets.lock().unwrap(),
+        vec![Some(4000), Some(8000)]
+    );
+}
+
+#[test]
 fn openai_processor_parses_and_validates_output() {
     let client = Arc::new(FixedInferenceClient {
-        text_response: sample_extraction_pipeline_stage1_notes(),
         json_response: sample_extraction_pipeline_stage2_response(),
     });
     let factory = OpenAiProcessorFactory::with_client(client, "gpt-4.1-mini", "gpt-5.4");
@@ -172,6 +297,12 @@ fn openai_processor_parses_and_validates_output() {
         .expect("processor should succeed");
 
     assert_eq!(output.pipeline_name, "openai_extraction_pipeline");
+    assert_eq!(output.model_name.as_deref(), Some("gpt-4.1-mini"));
+    assert_eq!(output.pipeline_version, "v2");
+    assert_eq!(
+        output.prompt_version.as_deref(),
+        Some("extraction-pipeline-v2")
+    );
     assert_eq!(output.classifications.len(), 1);
     assert_eq!(output.memories.len(), 1);
     assert_eq!(output.importance_score, 5);
@@ -180,7 +311,6 @@ fn openai_processor_parses_and_validates_output() {
 #[test]
 fn openai_processor_rejects_invalid_extraction_pipeline_memory_scope() {
     let client = Arc::new(FixedInferenceClient {
-        text_response: sample_extraction_pipeline_stage1_notes(),
         json_response: serde_json::json!({
             "summary": {
                 "title": "Bad extraction pipeline output",
@@ -206,7 +336,7 @@ fn openai_processor_rejects_invalid_extraction_pipeline_memory_scope() {
         })
         .to_string(),
     });
-    let factory = OpenAiProcessorFactory::with_client(client, "gpt-4.1-mini", "gpt-5.4");
+    let factory = OpenAiProcessorFactory::with_client(client.clone(), "gpt-4.1-mini", "gpt-5.4");
     let processor = factory
         .build(EnrichmentTier::Default)
         .expect("processor should build");
@@ -221,7 +351,6 @@ fn openai_processor_rejects_invalid_extraction_pipeline_memory_scope() {
 fn openai_processor_retries_once_on_invalid_output_and_accepts_repair() {
     let client = Arc::new(SequenceInferenceClient {
         responses: std::sync::Mutex::new(vec![
-            sample_extraction_pipeline_stage1_notes(),
             serde_json::json!({
                 "summary": {
                     "title": "Bad extraction pipeline output",
@@ -243,8 +372,9 @@ fn openai_processor_retries_once_on_invalid_output_and_accepts_repair() {
             .to_string(),
             sample_extraction_pipeline_stage2_response(),
         ]),
+        calls: std::sync::atomic::AtomicUsize::new(0),
     });
-    let factory = OpenAiProcessorFactory::with_client(client, "gpt-4.1-mini", "gpt-5.4");
+    let factory = OpenAiProcessorFactory::with_client(client.clone(), "gpt-4.1-mini", "gpt-5.4");
     let processor = factory
         .build(EnrichmentTier::Default)
         .expect("processor should build");
@@ -256,23 +386,12 @@ fn openai_processor_retries_once_on_invalid_output_and_accepts_repair() {
     assert_eq!(output.classifications.len(), 1);
     assert_eq!(output.memories.len(), 1);
     assert_eq!(output.importance_score, 5);
+    assert_eq!(client.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[test]
 fn openai_processor_drops_invalid_objects_without_rejecting_artifact() {
     let client = Arc::new(FixedInferenceClient {
-        text_response: "Summary
-Logo symbol preferences.
-
-Classifications
-
-Memories
-- title: Preferred HashBooks Logo Symbol | body: The original hash-in-book symbol should remain the preferred logo mark. | memory_type_hint: preference
-
-Entities
-
-Relationships"
-            .to_string(),
         json_response: serde_json::json!({
             "summary": {
                 "title": "Logo symbol preferences",

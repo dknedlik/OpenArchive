@@ -12,8 +12,7 @@ use super::*;
 
 pub struct OciProcessorFactory {
     client: Arc<OciClient>,
-    stage1_max_output_tokens: u32,
-    stage2_max_output_tokens: u32,
+    max_output_tokens: u32,
     repair_max_output_tokens: u32,
     heavy_model: String,
     fast_model: String,
@@ -23,11 +22,7 @@ impl OciProcessorFactory {
     pub fn new(config: OciConfig) -> Result<Self, String> {
         let client = Arc::new(OciClient::new(config));
         Ok(Self {
-            stage1_max_output_tokens: client
-                .config
-                .repair_max_output_tokens
-                .max(client.config.max_output_tokens),
-            stage2_max_output_tokens: client.config.max_output_tokens,
+            max_output_tokens: client.config.max_output_tokens,
             repair_max_output_tokens: client
                 .config
                 .repair_max_output_tokens
@@ -44,10 +39,8 @@ impl ArtifactProcessorFactory for OciProcessorFactory {
         let client: Arc<dyn InferenceClient> = self.client.clone();
         Ok(Box::new(ExtractionPipelineProcessor {
             client,
-            extract_model: self.heavy_model.clone(),
-            format_model: self.fast_model.clone(),
-            stage1_max_output_tokens: Some(self.stage1_max_output_tokens),
-            stage2_max_output_tokens: Some(self.stage2_max_output_tokens),
+            model: self.heavy_model.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
             repair_max_output_tokens: Some(self.repair_max_output_tokens),
             pipeline_name: "oci_extraction_pipeline",
             provider_name: "oci",
@@ -73,10 +66,8 @@ impl ArtifactProcessorFactory for OciProcessorFactory {
         let client: Arc<dyn InferenceClient> = self.client.clone();
         let processor: Box<dyn ArtifactProcessor> = Box::new(ExtractionPipelineProcessor {
             client,
-            extract_model: self.heavy_model.clone(),
-            format_model: self.fast_model.clone(),
-            stage1_max_output_tokens: Some(self.stage1_max_output_tokens),
-            stage2_max_output_tokens: Some(self.stage2_max_output_tokens),
+            model: self.heavy_model.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
             repair_max_output_tokens: Some(self.repair_max_output_tokens),
             pipeline_name: "oci_extraction_pipeline",
             provider_name: "oci",
@@ -313,69 +304,6 @@ fn sanitize_oci_response_schema(schema: &serde_json::Value) -> serde_json::Value
 }
 
 impl InferenceClient for OciClient {
-    fn complete_text(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-    ) -> Result<InferenceResult, ProcessorError> {
-        self.complete_text_with_max_output_tokens_override(
-            model,
-            system_prompt,
-            user_prompt,
-            self.config.max_output_tokens,
-        )
-    }
-
-    fn complete_text_with_max_output_tokens_override(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-        max_output_tokens: u32,
-    ) -> Result<InferenceResult, ProcessorError> {
-        let payload = match request_format_for_model(model) {
-            OciRequestFormat::Cohere => serde_json::json!({
-                "compartmentId": self.config.compartment_id,
-                "servingMode": {
-                    "servingType": "ON_DEMAND",
-                    "modelId": model
-                },
-                "chatRequest": {
-                    "apiFormat": "COHERE",
-                    "preambleOverride": system_prompt,
-                    "message": user_prompt,
-                    "maxTokens": effective_max_tokens_for_model(model, max_output_tokens),
-                    "temperature": 0
-                }
-            }),
-            OciRequestFormat::Generic => serde_json::json!({
-                "compartmentId": self.config.compartment_id,
-                "servingMode": {
-                    "servingType": "ON_DEMAND",
-                    "modelId": model
-                },
-                "chatRequest": {
-                    "apiFormat": "GENERIC",
-                    "messages": [
-                        {
-                            "role": "USER",
-                            "content": [{
-                                "type": "TEXT",
-                                "text": format!("{system_prompt}\n\n{user_prompt}")
-                            }]
-                        }
-                    ],
-                    "maxTokens": effective_max_tokens_for_model(model, max_output_tokens),
-                    "temperature": 0
-                }
-            }),
-        };
-
-        let response = self.invoke_cli(&payload)?;
-        parse_oci_chat_response(model, &response)
-    }
-
     fn complete_json(
         &self,
         model: &str,
@@ -435,7 +363,35 @@ fn parse_oci_chat_response(
             detail: "OCI response missing data.chat-response".to_string(),
         })?;
 
-    let raw_output = match request_format_for_model(model) {
+    let format = request_format_for_model(model);
+    let finish_reason = match format {
+        OciRequestFormat::Cohere => response
+            .get("finish-reason")
+            .or_else(|| response.get("finishReason"))
+            .and_then(serde_json::Value::as_str),
+        OciRequestFormat::Generic => response
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| {
+                choice
+                    .get("finish-reason")
+                    .or_else(|| choice.get("finishReason"))
+            })
+            .and_then(serde_json::Value::as_str),
+    };
+    if let Some(reason) = finish_reason.filter(|reason| {
+        reason.eq_ignore_ascii_case("max_tokens")
+            || (matches!(format, OciRequestFormat::Generic)
+                && reason.eq_ignore_ascii_case("length"))
+    }) {
+        return Err(ProcessorError::TruncatedInferenceOutput {
+            provider: "OCI",
+            reason: reason.to_string(),
+            detail: String::new(),
+        });
+    }
+    let raw_output = match format {
         OciRequestFormat::Cohere => response
             .get("text")
             .and_then(serde_json::Value::as_str)
@@ -712,5 +668,53 @@ mod tests {
             effective_max_tokens_for_model("google.gemini-2.5-flash", 8000),
             8000
         );
+    }
+
+    #[test]
+    fn oci_cohere_max_tokens_returns_truncated_error() {
+        let value = serde_json::json!({
+            "data": {
+                "chat-response": {
+                    "finish-reason": "MAX_TOKENS",
+                    "text": "{\"summary\": "
+                }
+            }
+        });
+        let err = parse_oci_chat_response("cohere.command-a-03-2025", &value)
+            .expect_err("Cohere MAX_TOKENS should fail as truncated");
+        assert!(matches!(
+            err,
+            ProcessorError::TruncatedInferenceOutput {
+                provider: "OCI",
+                ref reason,
+                ..
+            } if reason == "MAX_TOKENS"
+        ));
+    }
+
+    #[test]
+    fn oci_generic_length_finish_reason_returns_truncated_error() {
+        let value = serde_json::json!({
+            "data": {
+                "chat-response": {
+                    "choices": [{
+                        "finish-reason": "length",
+                        "message": {
+                            "content": [{ "type": "TEXT", "text": "{\"summary\": " }]
+                        }
+                    }]
+                }
+            }
+        });
+        let err = parse_oci_chat_response("meta.llama-3.3-70b-instruct", &value)
+            .expect_err("Generic length finish_reason should fail as truncated");
+        assert!(matches!(
+            err,
+            ProcessorError::TruncatedInferenceOutput {
+                provider: "OCI",
+                ref reason,
+                ..
+            } if reason == "length"
+        ));
     }
 }

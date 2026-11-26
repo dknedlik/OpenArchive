@@ -5,7 +5,7 @@ use crate::storage::postgres::{artifact_link, embedding::vector_literal, importe
 use crate::storage::retrieval_read_store::{
     ArchiveSearchCandidate, ArtifactDetailDerivedObject, ArtifactDetailRecord,
     ArtifactDetailSegment, ArtifactDetailView, DerivedObjectSearchResult, GraphRelatedEntry,
-    ObjectSearchFilters, SearchCandidateKind, SearchFilters,
+    ObjectSearchFilters, SearchCandidateKind, SearchFilters, SupportingArtifactSummary,
 };
 use crate::storage::types::{
     ArchiveLinkType, ClassificationTag, DerivedObjectType, EnrichmentStatus, LinkDirection,
@@ -805,6 +805,7 @@ fn map_derived_object_search_row(
         valid_from: row.get(10),
         valid_to: row.get(11),
         source_timestamp: row.get(12),
+        support_count: row.get::<_, i64>(13).max(0) as usize,
         score,
         similarity_score,
     })
@@ -904,6 +905,7 @@ pub fn search_objects(
                 to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                 to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                 to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
                 {score_sql} AS score
          FROM oa_derived_object d
          LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
@@ -920,7 +922,7 @@ pub fn search_objects(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let score: Option<f32> = row.get(13);
+        let score: Option<f32> = row.get(14);
         results.push(map_derived_object_search_row(&row, score, None)?);
     }
 
@@ -989,6 +991,7 @@ pub fn search_objects_by_embedding(
                 to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                 to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                 to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
                 GREATEST(0::real, (1 - (e.embedding <=> '{embedding_literal}'::vector))::real) AS similarity_score
          FROM oa_derived_object_embedding e
          JOIN oa_derived_object d ON d.derived_object_id = e.derived_object_id
@@ -1005,7 +1008,7 @@ pub fn search_objects_by_embedding(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let similarity: Option<f32> = row.get(13);
+        let similarity: Option<f32> = row.get(14);
         results.push(map_derived_object_search_row(&row, similarity, similarity)?);
     }
 
@@ -1029,7 +1032,8 @@ pub fn load_active_objects_by_ids(
                     to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
                     to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                     to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
-                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.object_status = 'active'
@@ -1065,7 +1069,8 @@ pub fn load_active_objects_by_ids_for_artifact(
                     to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
                     to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                     to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
-                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.object_status = 'active'
@@ -1104,7 +1109,8 @@ pub fn load_object_by_id(
                     to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
                     to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                     to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
-                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.derived_object_id = $1",
@@ -1115,6 +1121,83 @@ pub fn load_object_by_id(
     row.as_ref()
         .map(|row| map_derived_object_search_row(row, None, None))
         .transpose()
+}
+
+pub fn load_supporting_artifacts(
+    client: &mut Client,
+    connection_string: &str,
+    ids: &[String],
+    limit: usize,
+) -> StorageResult<Vec<SupportingArtifactSummary>> {
+    if ids.is_empty() || limit == 0 {
+        return Ok(vec![]);
+    }
+    let mut ids = ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    let rows = client
+        .query(
+            "SELECT s.derived_object_id, a.artifact_id, a.title, a.source_type, a.source_conversation_key,
+                    to_char(a.started_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS started_at,
+                    to_char(a.ended_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS ended_at,
+                    to_char(a.captured_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS captured_at
+             FROM oa_object_support s
+             JOIN oa_artifact a ON a.artifact_id = s.artifact_id
+             WHERE s.derived_object_id = ANY($1)
+             UNION
+             SELECT d.derived_object_id, a.artifact_id, a.title, a.source_type, a.source_conversation_key,
+                    to_char(a.started_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS started_at,
+                    to_char(a.ended_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS ended_at,
+                    to_char(a.captured_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS captured_at
+             FROM oa_derived_object d
+             JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+             WHERE d.derived_object_id = ANY($1) AND d.artifact_id IS NOT NULL",
+            &[&ids],
+        )
+        .map_err(|e| map_pg_err(connection_string, e))?;
+    let mut grouped = std::collections::BTreeMap::<String, SupportingArtifactSummary>::new();
+    for row in rows {
+        let oid: String = row.get(0);
+        let aid: String = row.get(1);
+        let st: String = row.get(3);
+        let src = SourceType::parse(&st).ok_or_else(|| StorageError::InvalidSourceType {
+            artifact_id: aid.clone(),
+            value: st,
+        })?;
+        let entry = grouped
+            .entry(aid.clone())
+            .or_insert_with(|| SupportingArtifactSummary {
+                artifact_id: aid,
+                title: row.get(2),
+                source_type: src,
+                note_path: row.get(4),
+                started_at: row.get(5),
+                ended_at: row.get(6),
+                captured_at: row.get(7),
+                supporting_object_ids: vec![],
+            });
+        entry.supporting_object_ids.push(oid)
+    }
+    let mut out = grouped.into_values().collect::<Vec<_>>();
+    for a in &mut out {
+        a.supporting_object_ids.sort();
+        a.supporting_object_ids.dedup()
+    }
+    out.sort_by(|a, b| {
+        b.ended_at
+            .as_ref()
+            .or(b.started_at.as_ref())
+            .or(b.captured_at.as_ref())
+            .cmp(
+                &a.ended_at
+                    .as_ref()
+                    .or(a.started_at.as_ref())
+                    .or(a.captured_at.as_ref()),
+            )
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+    });
+    out.truncate(limit);
+    Ok(out)
 }
 
 pub fn find_related_by_candidate_keys(
@@ -1139,7 +1222,7 @@ pub fn find_related_by_candidate_keys(
             .query(
                 "SELECT derived_object_id, artifact_id, derived_object_type, origin_kind,
                         scope_type, title, body_text, candidate_key, confidence_score,
-                        created_at, valid_from, valid_to, source_timestamp
+                        created_at, valid_from, valid_to, source_timestamp, support_count
                  FROM (
                      SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                             d.scope_type, d.title, d.body_text, d.candidate_key,
@@ -1147,7 +1230,8 @@ pub fn find_related_by_candidate_keys(
                             to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
                             to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                             to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
-                            to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                            to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
                      FROM oa_derived_object d
                      JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                      WHERE d.object_status = 'active'
@@ -1162,7 +1246,8 @@ pub fn find_related_by_candidate_keys(
                             to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
                             to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                             to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
-                            to_char(COALESCE(sa.ended_at, sa.started_at, sa.created_at_source, sa.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                            to_char(COALESCE(sa.ended_at, sa.started_at, sa.created_at_source, sa.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                            (SELECT COUNT(DISTINCT s2.artifact_id) FROM oa_object_support s2 WHERE s2.derived_object_id = d.derived_object_id)::bigint AS support_count
                      FROM oa_derived_object d
                      JOIN oa_object_support s ON s.derived_object_id = d.derived_object_id
                      JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id
@@ -1187,7 +1272,8 @@ pub fn find_related_by_candidate_keys(
                         to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
                         to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                         to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
-                        to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp
+                        to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
                  FROM oa_derived_object d
                  LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE d.object_status = 'active'
@@ -1258,6 +1344,7 @@ pub fn find_related_by_embedding(
                 to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                 to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                 to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
                 GREATEST(0::real, (1 - (e.embedding <=> '{embedding_literal}'::vector))::real) AS similarity_score
          FROM oa_derived_object_embedding e
          JOIN oa_derived_object d ON d.derived_object_id = e.derived_object_id
@@ -1274,7 +1361,7 @@ pub fn find_related_by_embedding(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let similarity: Option<f32> = row.get(13);
+        let similarity: Option<f32> = row.get(14);
         results.push(map_derived_object_search_row(&row, similarity, similarity)?);
     }
 

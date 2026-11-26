@@ -178,10 +178,10 @@ Recommended starting point for real imports:
 
 Current working guidance from import probes:
 
-- `gemini` is the current best extraction default after the redesign probes.
-  The strongest pair so far is a two-stage extraction flow:
-  `gemini-3-flash-preview` for Stage 1 judgment and `gemini-2.5-flash-lite`
-  for Stage 2 schema formatting.
+- `gemini` is the current best extraction default, running single-pass native
+  structured extraction (`extraction-pipeline-v2`) with explicit `MAX_TOKENS`
+  truncation handling and optional native Gemini Batch API support
+  (`OA_GEMINI_BATCH_ENABLED=true`).
 - `openai` remains supported, but it is no longer the recommended default for
   extraction in this pipeline.
 - `grok` is the strongest low-cost alternative, but still trails `openai` on
@@ -349,7 +349,11 @@ The current MCP surface includes:
 - `get_note_metadata`: imported note metadata and note-link retrieval for
   Obsidian and markdown-style artifacts
 - `search_objects`: derived-object search with optional embedding-backed
-  semantic ranking
+  semantic ranking, recency/origin/corroboration blending, and `support_count`
+- `get_entity_context`: cross-artifact canonical entity dossier with supporting
+  artifacts and 1-hop typed `ArchiveLink` neighborhoods
+- `get_topic_context`: ranked cross-artifact topic dossier combining matching
+  entities, memories, summaries, graph links, and supporting artifacts
 - `list_artifacts`: filtered artifact browsing
 - `get_timeline`: chronological artifact browsing with optional filters
 - `get_related`: one-hop related-object traversal

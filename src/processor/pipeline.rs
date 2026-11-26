@@ -19,8 +19,8 @@ pub(crate) use cleanup::{
     normalize_optional_text,
 };
 pub(crate) use prompts::{
-    attach_output_preview, build_reconciliation_prompt, build_repair_prompt, preview,
-    should_retry_with_repair, RECONCILIATION_SYSTEM_PROMPT,
+    attach_output_preview, build_reconciliation_prompt, build_repair_prompt,
+    build_truncation_retry_prompt, preview, should_retry_with_repair, RECONCILIATION_SYSTEM_PROMPT,
 };
 pub(crate) use reconciliation::{validate_input, ModelReconciliationOutput};
 pub(crate) use schema::{reconciliation_output_schema, reconciliation_output_schema_wrapper};

@@ -6,6 +6,7 @@ use crate::storage::retrieval_read_store::{
     ArchiveSearchCandidate, ArchiveSearchReadStore, ArtifactDetailReadStore, ArtifactDetailView,
     CrossArtifactReadStore, DerivedObjectLookupStore, DerivedObjectSearchResult,
     DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, SearchFilters,
+    SupportingArtifactSummary,
 };
 use crate::storage::review_read_store::{
     NewReviewDecision, ReviewCandidate, ReviewQueueFilters, ReviewReadStore, ReviewWriteStore,
@@ -114,6 +115,19 @@ impl ArtifactDetailReadStore for PostgresRetrievalReadStore {
 }
 
 impl DerivedObjectSearchStore for PostgresRetrievalReadStore {
+    fn load_object_by_id(&self, id: &str) -> StorageResult<Option<DerivedObjectSearchResult>> {
+        self.client
+            .with_client(|c| retrieval::load_object_by_id(c, self.client.connection_string(), id))
+    }
+    fn load_supporting_artifacts(
+        &self,
+        ids: &[String],
+        limit: usize,
+    ) -> StorageResult<Vec<SupportingArtifactSummary>> {
+        self.client.with_client(|c| {
+            retrieval::load_supporting_artifacts(c, self.client.connection_string(), ids, limit)
+        })
+    }
     fn search_objects(
         &self,
         filters: &ObjectSearchFilters,

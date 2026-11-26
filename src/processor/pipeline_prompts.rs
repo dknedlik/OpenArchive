@@ -105,4 +105,14 @@ Previous output problem: {}\n",
     )
 }
 
+pub(crate) fn build_truncation_retry_prompt(
+    original_prompt: &str,
+    error: &ProcessorError,
+) -> String {
+    format!(
+        "{original_prompt}\n\nYour previous response reached the output token limit. Be more concise: keep only the highest-value non-overlapping memories, entities, and relationships. Return complete valid JSON matching the schema, with no extra text, and stay within the output token budget. Previous output problem: {}",
+        error.compact_reason()
+    )
+}
+
 pub(crate) const RECONCILIATION_SYSTEM_PROMPT: &str = "You are OpenArchive's strict ambiguous-match adjudicator. You are not reconciling a whole artifact; you are resolving a small set of candidate-vs-existing-object comparisons. Use only the provided candidates and candidate_match_options. Return ONLY valid JSON.\n\nRules:\n1. Prefer create_new over a weak merge.\n2. Use an existing-object action only when a provided match option clearly refers to the same underlying object.\n3. Never merge identities, projects, memories, or relationships on vague topical overlap.\n4. Any decision that uses an existing-object action must include the exact matched_object_id from candidate_match_options.\n5. If you cannot name an exact matched_object_id from candidate_match_options, choose create_new.\n6. Output valid JSON only.";

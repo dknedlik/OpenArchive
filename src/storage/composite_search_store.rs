@@ -4,8 +4,8 @@ use std::sync::Arc;
 use crate::error::StorageResult;
 use crate::storage::retrieval_read_store::{
     CrossArtifactReadStore, DerivedObjectLookupStore, DerivedObjectSearchResult,
-    DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, VectorSearchHit,
-    VectorSearchStore,
+    DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, SupportingArtifactSummary,
+    VectorSearchHit, VectorSearchStore,
 };
 use crate::storage::types::DerivedObjectType;
 
@@ -35,6 +35,16 @@ impl CompositeDerivedObjectSearchStore {
 }
 
 impl DerivedObjectSearchStore for CompositeDerivedObjectSearchStore {
+    fn load_object_by_id(&self, id: &str) -> StorageResult<Option<DerivedObjectSearchResult>> {
+        self.lookup_store.load_object_by_id(id)
+    }
+    fn load_supporting_artifacts(
+        &self,
+        ids: &[String],
+        limit: usize,
+    ) -> StorageResult<Vec<SupportingArtifactSummary>> {
+        self.lexical_store.load_supporting_artifacts(ids, limit)
+    }
     fn search_objects(
         &self,
         filters: &ObjectSearchFilters,

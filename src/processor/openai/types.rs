@@ -39,6 +39,10 @@ pub(crate) struct OpenRouterResponsesContentItem {
 #[derive(Debug, Deserialize)]
 pub(crate) struct OpenRouterResponsesResponse {
     #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(default)]
+    pub(crate) incomplete_details: Option<OpenRouterIncompleteDetails>,
+    #[serde(default)]
     output_text: String,
     #[serde(default)]
     output: Vec<OpenRouterResponsesOutputItem>,
@@ -47,6 +51,21 @@ pub(crate) struct OpenRouterResponsesResponse {
 }
 
 impl OpenRouterResponsesResponse {
+    pub(crate) fn truncation_reason(&self) -> Option<&str> {
+        if self.status.as_deref() != Some("incomplete") {
+            return None;
+        }
+        match self
+            .incomplete_details
+            .as_ref()
+            .and_then(|details| details.reason.as_deref())
+        {
+            Some("max_output_tokens") => Some("max_output_tokens"),
+            Some("length") => Some("length"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn flatten_text(self) -> String {
         if !self.output_text.trim().is_empty() {
             return self.output_text;
@@ -87,6 +106,26 @@ impl OpenRouterResponsesResponse {
 
         reasoning_texts.join("")
     }
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_incomplete_output_budget() {
+        let response: OpenRouterResponsesResponse = serde_json::from_str(
+            r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}"#,
+        )
+        .unwrap();
+        assert_eq!(response.truncation_reason(), Some("max_output_tokens"));
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OpenRouterIncompleteDetails {
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
 }
 
 impl InferenceUsage {

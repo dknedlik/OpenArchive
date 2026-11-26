@@ -62,6 +62,7 @@ fn should_include_payload_text(value: &Value) -> bool {
         "context_pack",
         "note",
         "found",
+        "topic",
     ]
     .iter()
     .any(|key| value.get(key).is_some())
@@ -242,6 +243,32 @@ fn summarize_tool_result(value: &Value) -> String {
         return format!(
             "artifact: {} summaries, {} entities, {} memories, {} segments",
             summaries, entities, memories, segments
+        );
+    }
+
+    let count = |key: &str| value.get(key).and_then(Value::as_array).map_or(0, Vec::len);
+    if let Some(topic) = value.get("topic").and_then(Value::as_str) {
+        let label: String = topic.chars().take(120).collect();
+        return format!(
+            "Topic context for {label}: {} entities, {} memories, {} summaries, {} links, {} supporting artifacts",
+            count("entities"), count("memories"), count("summaries"), count("links"), count("supporting_artifacts")
+        );
+    }
+    if let Some(entity) = value.get("entity") {
+        if entity.is_null() {
+            return "Entity context: no matching entity".to_string();
+        }
+        let label: String = entity
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| entity.get("derived_object_id").and_then(Value::as_str))
+            .unwrap_or("entity")
+            .chars()
+            .take(120)
+            .collect();
+        return format!(
+            "Entity context for {label}: {} memories, {} summaries, {} related entities, {} alternate entities, {} supporting artifacts",
+            count("memories"), count("summaries"), count("related_entities"), count("alternate_entities"), count("supporting_artifacts")
         );
     }
 

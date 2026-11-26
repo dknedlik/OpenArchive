@@ -33,6 +33,7 @@ pub mod operator_store;
 pub mod oracle;
 pub mod postgres;
 pub mod retrieval_read_store;
+pub use retrieval_read_store::SupportingArtifactSummary;
 pub mod review_read_store;
 pub mod segment_store;
 pub mod sqlite;

@@ -37,10 +37,8 @@ impl ArtifactProcessorFactory for AnthropicProcessorFactory {
         let client: Arc<dyn InferenceClient> = self.client.clone();
         Ok(Box::new(ExtractionPipelineProcessor {
             client,
-            extract_model: self.heavy_model.clone(),
-            format_model: self.fast_model.clone(),
-            stage1_max_output_tokens: Some(self.max_output_tokens),
-            stage2_max_output_tokens: Some(self.max_output_tokens),
+            model: self.heavy_model.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
             repair_max_output_tokens: Some(self.max_output_tokens),
             pipeline_name: "anthropic_extraction_pipeline",
             provider_name: "anthropic",
@@ -65,10 +63,8 @@ impl ArtifactProcessorFactory for AnthropicProcessorFactory {
         let client: Arc<dyn InferenceClient> = self.client.clone();
         let processor: Box<dyn ArtifactProcessor> = Box::new(ExtractionPipelineProcessor {
             client,
-            extract_model: self.heavy_model.clone(),
-            format_model: self.fast_model.clone(),
-            stage1_max_output_tokens: Some(self.max_output_tokens),
-            stage2_max_output_tokens: Some(self.max_output_tokens),
+            model: self.heavy_model.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
             repair_max_output_tokens: Some(self.max_output_tokens),
             pipeline_name: "anthropic_extraction_pipeline",
             provider_name: "anthropic",
@@ -115,98 +111,6 @@ impl AnthropicClient {
 }
 
 impl InferenceClient for AnthropicClient {
-    fn complete_text(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-    ) -> Result<InferenceResult, ProcessorError> {
-        self.complete_text_with_max_output_tokens_override(
-            model,
-            system_prompt,
-            user_prompt,
-            self.max_output_tokens,
-        )
-    }
-
-    fn complete_text_with_max_output_tokens_override(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-        max_output_tokens: u32,
-    ) -> Result<InferenceResult, ProcessorError> {
-        let endpoint = format!("{}/messages", self.base_url);
-        let body = serde_json::json!({
-            "model": model,
-            "max_tokens": max_output_tokens,
-            "system": system_prompt,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": user_prompt
-                }
-            ]
-        });
-        let request_body = serde_json::to_vec(&body)
-            .map_err(|source| ProcessorError::SerializePrompt { source })?;
-
-        let response = self
-            .client
-            .post(endpoint)
-            .body(request_body)
-            .send()
-            .map_err(|source| ProcessorError::SendInferenceRequest { source })?;
-
-        let status = response.status();
-        let response_text = response
-            .text()
-            .map_err(|source| ProcessorError::ReadInferenceResponse { source })?;
-
-        if !status.is_success() {
-            return Err(ProcessorError::InferenceHttpStatus {
-                status: status.as_u16(),
-                body_preview: preview(&response_text),
-                retry_after_seconds: None,
-            });
-        }
-
-        let parsed: types::AnthropicMessagesResponse = serde_json::from_str(&response_text)
-            .map_err(|source| ProcessorError::ParseInferenceResponse {
-                source,
-                body_preview: preview(&response_text),
-            })?;
-
-        let output_text = parsed
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                types::AnthropicContentBlock::Text { text } if !text.trim().is_empty() => {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if output_text.trim().is_empty() {
-            return Err(ProcessorError::Message {
-                message: format!(
-                    "Anthropic messages returned no text content{}",
-                    parsed
-                        .stop_reason
-                        .as_deref()
-                        .map(|reason| format!(" (stop_reason={reason})"))
-                        .unwrap_or_default()
-                ),
-            });
-        }
-
-        Ok(InferenceResult {
-            output_text,
-            usage: parsed.usage.map(InferenceUsage::from_anthropic_usage),
-        })
-    }
-
     fn complete_json(
         &self,
         model: &str,
@@ -274,42 +178,57 @@ impl InferenceClient for AnthropicClient {
             });
         }
 
-        let parsed: types::AnthropicMessagesResponse = serde_json::from_str(&response_text)
-            .map_err(|source| ProcessorError::ParseInferenceResponse {
-                source,
-                body_preview: preview(&response_text),
-            })?;
-
-        let tool_input = parsed
-            .content
-            .iter()
-            .find_map(|block| match block {
-                AnthropicContentBlock::ToolUse { name, input, .. }
-                    if name == "record_enrichment" =>
-                {
-                    Some(input.clone())
-                }
-                _ => None,
-            })
-            .ok_or_else(|| ProcessorError::Message {
-                message: format!(
-                    "Anthropic messages returned no enrichment tool result{}",
-                    parsed
-                        .stop_reason
-                        .as_deref()
-                        .map(|reason| format!(" (stop_reason={reason})"))
-                        .unwrap_or_default()
-                ),
-            })?;
-
-        let output_text = serde_json::to_string(&tool_input)
-            .map_err(|source| ProcessorError::SerializePrompt { source })?;
-
-        Ok(InferenceResult {
-            output_text,
-            usage: parsed.usage.map(InferenceUsage::from_anthropic_usage),
-        })
+        parse_anthropic_json_response(&response_text, max_output_tokens)
     }
+}
+
+fn parse_anthropic_json_response(
+    response_text: &str,
+    max_output_tokens: u32,
+) -> Result<InferenceResult, ProcessorError> {
+    let parsed: types::AnthropicMessagesResponse =
+        serde_json::from_str(response_text).map_err(|source| {
+            ProcessorError::ParseInferenceResponse {
+                source,
+                body_preview: preview(response_text),
+            }
+        })?;
+
+    if parsed.stop_reason.as_deref() == Some("max_tokens") {
+        return Err(ProcessorError::TruncatedInferenceOutput {
+            provider: "Anthropic",
+            reason: "max_tokens".to_string(),
+            detail: format!(" (max_output_tokens={max_output_tokens})"),
+        });
+    }
+
+    let tool_input = parsed
+        .content
+        .iter()
+        .find_map(|block| match block {
+            AnthropicContentBlock::ToolUse { name, input, .. } if name == "record_enrichment" => {
+                Some(input.clone())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| ProcessorError::Message {
+            message: format!(
+                "Anthropic messages returned no enrichment tool result{}",
+                parsed
+                    .stop_reason
+                    .as_deref()
+                    .map(|reason| format!(" (stop_reason={reason})"))
+                    .unwrap_or_default()
+            ),
+        })?;
+
+    let output_text = serde_json::to_string(&tool_input)
+        .map_err(|source| ProcessorError::SerializePrompt { source })?;
+
+    Ok(InferenceResult {
+        output_text,
+        usage: parsed.usage.map(InferenceUsage::from_anthropic_usage),
+    })
 }
 
 impl AnthropicClient {
@@ -321,5 +240,28 @@ impl AnthropicClient {
             })
             .cloned()
             .unwrap_or_else(|| schema.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_max_tokens_stop_reason_returns_truncated_error() {
+        let body = r#"{
+            "stop_reason": "max_tokens",
+            "content": [{"type": "tool_use", "id": "tu_1", "name": "record_enrichment", "input": {"summary": {}}}]
+        }"#;
+        let err = parse_anthropic_json_response(body, 4000)
+            .expect_err("max_tokens should fail as truncated");
+        assert!(matches!(
+            err,
+            ProcessorError::TruncatedInferenceOutput {
+                provider: "Anthropic",
+                ref reason,
+                ..
+            } if reason == "max_tokens"
+        ));
     }
 }

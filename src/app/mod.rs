@@ -5,6 +5,7 @@ pub mod imports;
 pub mod retrieval;
 pub mod review;
 pub mod search;
+pub mod subject_context;
 pub mod writeback;
 
 use std::sync::Arc;
@@ -25,6 +26,7 @@ pub struct ArchiveApplication {
     pub artifact_detail: Option<artifact_detail::ArtifactDetailService>,
     pub context_pack: Option<context_pack::ContextPackService>,
     pub object_search: Option<search::ObjectSearchService>,
+    pub subject_context: Option<subject_context::SubjectContextService>,
     pub review: Option<review::ReviewService>,
     pub writeback: Option<writeback::WritebackService>,
 }
@@ -60,6 +62,16 @@ impl ArchiveApplication {
             .as_ref()
             .ok_or(crate::error::StorageError::ServiceUnavailable {
                 service_name: "object_search",
+            })
+    }
+
+    pub fn require_subject_context(
+        &self,
+    ) -> crate::error::StorageResult<&subject_context::SubjectContextService> {
+        self.subject_context
+            .as_ref()
+            .ok_or(crate::error::StorageError::ServiceUnavailable {
+                service_name: "subject_context",
             })
     }
 
@@ -135,8 +147,14 @@ impl ArchiveApplication {
             }),
             artifact_detail: artifact_detail_store.map(artifact_detail::ArtifactDetailService::new),
             context_pack,
-            object_search: object_search_store.map(|store| {
+            object_search: object_search_store.clone().map(|store| {
                 search::ObjectSearchService::new(store, object_search_embedding_provider.clone())
+            }),
+            subject_context: object_search_store.map(|store| {
+                subject_context::SubjectContextService::new(
+                    store,
+                    object_search_embedding_provider.clone(),
+                )
             }),
             review: review_store.map(review::ReviewService::new),
             writeback: writeback_store

@@ -3,23 +3,6 @@ use std::sync::Arc;
 use super::*;
 
 pub(crate) trait InferenceClient: Send + Sync {
-    fn complete_text(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-    ) -> Result<InferenceResult, ProcessorError>;
-
-    fn complete_text_with_max_output_tokens_override(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-        _max_output_tokens: u32,
-    ) -> Result<InferenceResult, ProcessorError> {
-        self.complete_text(model, system_prompt, user_prompt)
-    }
-
     fn complete_json(
         &self,
         model: &str,

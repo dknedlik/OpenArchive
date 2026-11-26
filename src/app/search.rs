@@ -1,3 +1,4 @@
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use std::sync::Arc;
 
 use log::warn;
@@ -86,6 +87,14 @@ impl ArchiveSearchService {
     }
 
     pub fn search(&self, request: ArchiveSearchRequest) -> Result<ArchiveSearchResponse> {
+        self.search_at(request, current_utc_time())
+    }
+
+    fn search_at(
+        &self,
+        request: ArchiveSearchRequest,
+        now: DateTime<Utc>,
+    ) -> Result<ArchiveSearchResponse> {
         let query_text = request.query_text.trim();
         if query_text.is_empty() {
             return Ok(ArchiveSearchResponse { hits: Vec::new() });
@@ -125,7 +134,16 @@ impl ArchiveSearchService {
                     },
                 },
                 snippet: candidate.snippet,
-                score: candidate.score_hint as f32 / 100.0,
+                score: (candidate.score_hint as f32 / 100.0)
+                    * (1.0
+                        + recency_bonus(
+                            candidate
+                                .ended_at
+                                .as_deref()
+                                .or(candidate.started_at.as_deref())
+                                .and_then(parse_utc_timestamp),
+                            now,
+                        )),
                 started_at: candidate.started_at,
                 ended_at: candidate.ended_at,
             })
@@ -133,7 +151,8 @@ impl ArchiveSearchService {
         let mut hits = group_archive_hits(lexical_hits);
 
         if should_supplement_archive_hits(&request.filters, query_text, hits.len(), limit) {
-            let semantic_hits = self.semantic_archive_hits(query_text, &request.filters, limit)?;
+            let semantic_hits =
+                self.semantic_archive_hits(query_text, &request.filters, limit, now)?;
             append_unique_hits(&mut hits, group_archive_hits(semantic_hits), limit);
         }
 
@@ -147,6 +166,7 @@ impl ArchiveSearchService {
         query_text: &str,
         filters: &SearchFilters,
         limit: usize,
+        now: DateTime<Utc>,
     ) -> Result<Vec<ArchiveSearchHit>> {
         let Some(semantic_store) = &self.semantic_store else {
             return Ok(Vec::new());
@@ -190,14 +210,22 @@ impl ArchiveSearchService {
             .map(|result| {
                 let snippet = archive_semantic_snippet(&result);
                 ArchiveSearchHit {
-                    artifact_id: result.artifact_id,
+                    artifact_id: result.artifact_id.clone(),
                     match_kind: SearchMatchKind::DerivedObject {
-                        derived_object_id: result.derived_object_id,
+                        derived_object_id: result.derived_object_id.clone(),
                         derived_type: result.derived_object_type,
                     },
                     snippet,
-                    score: result.similarity_score.or(result.score).unwrap_or_default(),
-                    started_at: None,
+                    score: apply_object_ranking_signals(
+                        result.similarity_score.or(result.score).unwrap_or_default(),
+                        &result,
+                        now,
+                    ),
+                    started_at: result
+                        .source_timestamp
+                        .clone()
+                        .or(result.valid_from.clone())
+                        .or(result.created_at.clone()),
                     ended_at: None,
                 }
             })
@@ -318,8 +346,17 @@ impl ObjectSearchService {
 
     pub fn search(
         &self,
+        filters: ObjectSearchFilters,
+        limit: usize,
+    ) -> Result<Vec<DerivedObjectSearchResult>> {
+        self.search_at(filters, limit, current_utc_time())
+    }
+
+    fn search_at(
+        &self,
         mut filters: ObjectSearchFilters,
         limit: usize,
+        now: DateTime<Utc>,
     ) -> Result<Vec<DerivedObjectSearchResult>> {
         let limit = limit.max(1);
         filters.query = filters
@@ -335,10 +372,10 @@ impl ObjectSearchService {
             .map_err(OpenArchiveError::from)?;
 
         let Some(query) = filters.query.clone() else {
-            return Ok(truncate_results(lexical, limit));
+            return Ok(rank_filter_only(lexical, limit, now));
         };
         let Some(provider) = &self.embedding_provider else {
-            return Ok(truncate_results(lexical, limit));
+            return Ok(rank_lexical_only(lexical, limit, now));
         };
 
         let mut query_vectors = match provider.embed_texts(&[query]) {
@@ -350,19 +387,19 @@ impl ObjectSearchService {
                     provider.model_name(),
                     err
                 );
-                return Ok(truncate_results(lexical, limit));
+                return Ok(rank_lexical_only(lexical, limit, now));
             }
         };
         let query_vector = query_vectors.pop().unwrap_or_default();
         if query_vector.is_empty() {
-            return Ok(truncate_results(lexical, limit));
+            return Ok(rank_lexical_only(lexical, limit, now));
         }
         let semantic = self
             .store
             .search_objects_by_embedding(&filters, &query_vector, fetch_limit)
             .map_err(OpenArchiveError::from)?;
 
-        Ok(merge_results(lexical, semantic, limit))
+        Ok(merge_results_at(lexical, semantic, limit, now))
     }
 
     pub fn get_related(
@@ -378,26 +415,19 @@ impl ObjectSearchService {
     }
 }
 
-fn truncate_results(
-    mut results: Vec<DerivedObjectSearchResult>,
-    limit: usize,
-) -> Vec<DerivedObjectSearchResult> {
-    results.truncate(limit);
-    results
-}
-
-fn merge_results(
+fn merge_results_at(
     lexical: Vec<DerivedObjectSearchResult>,
     semantic: Vec<DerivedObjectSearchResult>,
     limit: usize,
+    now: DateTime<Utc>,
 ) -> Vec<DerivedObjectSearchResult> {
     use std::collections::HashMap;
     use std::collections::HashSet;
 
     // Collect semantic IDs so we can tell which lexical results had no semantic match.
-    let semantic_ids: HashSet<&str> = semantic
+    let semantic_ids: HashSet<String> = semantic
         .iter()
-        .map(|r| r.derived_object_id.as_str())
+        .map(|r| r.derived_object_id.clone())
         .collect();
 
     let mut merged: HashMap<String, DerivedObjectSearchResult> = HashMap::new();
@@ -422,9 +452,9 @@ fn merge_results(
             .clamp(0.0, 1.0);
         match merged.get_mut(&result.derived_object_id) {
             Some(existing) => {
-                // This entry appeared in both lists — blend the scores.
+                // This entry appeared in both lists — `existing.score` was already normalized above.
                 let lexical_score = existing.score.unwrap_or_default();
-                existing.score = Some((lexical_score * 0.4) + (semantic_score * 0.6));
+                let base_score = (lexical_score * 0.4) + (semantic_score * 0.6);
                 existing.similarity_score = Some(semantic_score);
                 if existing.title.is_none() {
                     existing.title = result.title.take();
@@ -432,11 +462,20 @@ fn merge_results(
                 if existing.body_text.is_none() {
                     existing.body_text = result.body_text.take();
                 }
+                existing.support_count = existing.support_count.max(result.support_count);
+                existing.valid_from = existing.valid_from.take().or(result.valid_from.take());
+                existing.valid_to = existing.valid_to.take().or(result.valid_to.take());
+                existing.source_timestamp = existing
+                    .source_timestamp
+                    .take()
+                    .or(result.source_timestamp.take());
+                existing.created_at = existing.created_at.take().or(result.created_at.take());
+                existing.score = Some(apply_object_ranking_signals(base_score, existing, now));
             }
             None => {
                 // Semantic-only: keep full semantic score — penalizing these
                 // would bury the best semantic matches below lexical noise.
-                result.score = Some(semantic_score);
+                result.score = Some(apply_object_ranking_signals(semantic_score, &result, now));
                 result.similarity_score = Some(semantic_score);
                 merged.insert(result.derived_object_id.clone(), result);
             }
@@ -444,16 +483,151 @@ fn merge_results(
     }
 
     let mut results = merged.into_values().collect::<Vec<_>>();
-    results.sort_by(|left, right| {
-        right
-            .score
-            .unwrap_or_default()
-            .total_cmp(&left.score.unwrap_or_default())
-            .then_with(|| left.artifact_id.cmp(&right.artifact_id))
-            .then_with(|| left.derived_object_id.cmp(&right.derived_object_id))
+    for result in &mut results {
+        if !semantic_ids.contains(&result.derived_object_id) {
+            let base = result.score.unwrap_or_default();
+            result.score = Some(apply_object_ranking_signals(base, result, now));
+        }
+    }
+    sort_object_results(&mut results);
+    results.truncate(limit);
+    results
+}
+
+fn rank_lexical_only(
+    mut results: Vec<DerivedObjectSearchResult>,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> Vec<DerivedObjectSearchResult> {
+    for result in &mut results {
+        result.score = Some(apply_object_ranking_signals(
+            normalize_lexical_score(result.score.unwrap_or_default()),
+            result,
+            now,
+        ));
+    }
+    sort_object_results(&mut results);
+    results.truncate(limit);
+    results
+}
+
+fn rank_filter_only(
+    mut results: Vec<DerivedObjectSearchResult>,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> Vec<DerivedObjectSearchResult> {
+    results.sort_by(|a, b| {
+        let a_score = apply_object_ranking_signals(
+            a.confidence_score.unwrap_or(0.5).clamp(0.1, 1.0) as f32,
+            a,
+            now,
+        );
+        let b_score = apply_object_ranking_signals(
+            b.confidence_score.unwrap_or(0.5).clamp(0.1, 1.0) as f32,
+            b,
+            now,
+        );
+        b_score
+            .total_cmp(&a_score)
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+            .then_with(|| a.derived_object_id.cmp(&b.derived_object_id))
     });
     results.truncate(limit);
     results
+}
+
+fn sort_object_results(results: &mut [DerivedObjectSearchResult]) {
+    results.sort_by(|a, b| {
+        b.score
+            .unwrap_or_default()
+            .total_cmp(&a.score.unwrap_or_default())
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+            .then_with(|| a.derived_object_id.cmp(&b.derived_object_id))
+    });
+}
+
+fn current_utc_time() -> DateTime<Utc> {
+    DateTime::<Utc>::from(std::time::SystemTime::now())
+}
+
+fn parse_utc_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    let s = value.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = DateTime::parse_from_rfc3339(s) {
+        return Some(ts.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(DateTime::from_naive_utc_and_offset(dt, Utc));
+        }
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok().map(|d| {
+        DateTime::from_naive_utc_and_offset(d.and_hms_opt(0, 0, 0).expect("valid midnight"), Utc)
+    })
+}
+
+fn recency_bonus(timestamp: Option<DateTime<Utc>>, now: DateTime<Utc>) -> f32 {
+    timestamp
+        .map(|ts| 0.08 / (1.0 + (now - ts).num_seconds().max(0) as f32 / 86_400.0 / 90.0))
+        .unwrap_or(0.0)
+}
+
+fn validity_multiplier(valid_to: Option<&str>, now: DateTime<Utc>) -> f32 {
+    if valid_to
+        .and_then(parse_utc_timestamp)
+        .is_some_and(|end| end < now)
+    {
+        0.85
+    } else {
+        1.0
+    }
+}
+
+fn origin_bonus(origin: crate::storage::OriginKind) -> f32 {
+    match origin {
+        crate::storage::OriginKind::Explicit | crate::storage::OriginKind::UserConfirmed => 0.10,
+        crate::storage::OriginKind::AgentContributed => 0.06,
+        crate::storage::OriginKind::Inferred | crate::storage::OriginKind::Deterministic => 0.0,
+    }
+}
+
+fn corroboration_bonus(support_count: usize) -> f32 {
+    if support_count <= 1 {
+        0.0
+    } else {
+        (0.04 * (support_count as f32).ln()).min(0.12)
+    }
+}
+
+fn apply_object_ranking_signals(
+    base_score: f32,
+    result: &DerivedObjectSearchResult,
+    now: DateTime<Utc>,
+) -> f32 {
+    let valid_from = result.valid_from.as_deref().and_then(parse_utc_timestamp);
+    let effective_ts = match valid_from {
+        Some(timestamp) => (timestamp <= now).then_some(timestamp),
+        None => [
+            result.source_timestamp.as_deref(),
+            result.created_at.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(parse_utc_timestamp),
+    };
+    (base_score.max(0.0)
+        * (1.0
+            + recency_bonus(effective_ts, now)
+            + origin_bonus(result.origin_kind)
+            + corroboration_bonus(result.support_count)))
+        * validity_multiplier(result.valid_to.as_deref(), now)
 }
 
 fn normalize_lexical_score(score: f32) -> f32 {
@@ -511,6 +685,7 @@ mod tests {
                 valid_from: None,
                 valid_to: None,
                 source_timestamp: None,
+                support_count: 0,
                 score: Some(2.0),
                 similarity_score: None,
             }])
@@ -536,6 +711,7 @@ mod tests {
                 valid_from: None,
                 valid_to: None,
                 source_timestamp: None,
+                support_count: 0,
                 score: Some(0.75),
                 similarity_score: Some(0.75),
             }])
@@ -597,6 +773,144 @@ mod tests {
             .expect("blank query should succeed");
 
         assert!(response.hits.is_empty());
+    }
+
+    fn fixed_now() -> DateTime<Utc> {
+        parse_utc_timestamp("2026-01-01T00:00:00Z").unwrap()
+    }
+
+    fn ranked_result(
+        id: &str,
+        origin: crate::storage::OriginKind,
+        timestamp: Option<&str>,
+    ) -> DerivedObjectSearchResult {
+        DerivedObjectSearchResult {
+            derived_object_id: id.to_string(),
+            artifact_id: Some(format!("artifact-{id}")),
+            derived_object_type: DerivedObjectType::Memory,
+            origin_kind: origin,
+            scope_type: crate::storage::ScopeType::Artifact,
+            title: None,
+            body_text: None,
+            candidate_key: None,
+            confidence_score: Some(0.5),
+            created_at: None,
+            valid_from: timestamp.map(str::to_string),
+            valid_to: None,
+            source_timestamp: None,
+            support_count: 0,
+            score: Some(1.0),
+            similarity_score: Some(0.8),
+        }
+    }
+
+    #[test]
+    fn object_ranking_falls_back_to_each_parseable_timestamp() {
+        let now = fixed_now();
+        let recent = ranked_result(
+            "test",
+            crate::storage::OriginKind::Inferred,
+            Some("2025-12-30T00:00:00Z"),
+        );
+        let expected = apply_object_ranking_signals(1.0, &recent, now);
+        assert!(expected > 1.0);
+
+        let mut fallback = recent;
+        fallback.valid_from = Some("malformed-valid-from".into());
+        fallback.source_timestamp = Some("2025-12-29T19:00:00-05:00".into());
+        assert_eq!(apply_object_ranking_signals(1.0, &fallback, now), expected);
+
+        fallback.source_timestamp = Some("malformed-source-timestamp".into());
+        fallback.created_at = Some("2025-12-30T02:00:00+02:00".into());
+        assert_eq!(apply_object_ranking_signals(1.0, &fallback, now), expected);
+    }
+
+    #[test]
+    fn object_ranking_gives_no_recency_bonus_before_valid_from() {
+        let now = fixed_now();
+        let mut future = ranked_result(
+            "future",
+            crate::storage::OriginKind::Inferred,
+            Some("2025-12-31T19:30:00-05:00"),
+        );
+        future.source_timestamp = Some("2025-12-31".into());
+        assert_eq!(apply_object_ranking_signals(1.0, &future, now), 1.0);
+    }
+
+    #[test]
+    fn object_ranking_signals_cover_recency_validity_origin_and_support() {
+        let now = fixed_now();
+        let recent = ranked_result(
+            "recent",
+            crate::storage::OriginKind::Inferred,
+            Some("2025-12-31"),
+        );
+        let old = ranked_result(
+            "old",
+            crate::storage::OriginKind::Inferred,
+            Some("2020-01-01"),
+        );
+        assert!(
+            apply_object_ranking_signals(1.0, &recent, now)
+                > apply_object_ranking_signals(1.0, &old, now)
+        );
+
+        let mut expired = recent.clone();
+        expired.valid_to = Some("2025-12-31".into());
+        assert!(
+            apply_object_ranking_signals(1.0, &recent, now)
+                > apply_object_ranking_signals(1.0, &expired, now)
+        );
+
+        let explicit = ranked_result("explicit", crate::storage::OriginKind::Explicit, None);
+        let agent = ranked_result("agent", crate::storage::OriginKind::AgentContributed, None);
+        let inferred = ranked_result("inferred", crate::storage::OriginKind::Inferred, None);
+        assert!(
+            apply_object_ranking_signals(1.0, &explicit, now)
+                > apply_object_ranking_signals(1.0, &agent, now)
+        );
+        assert!(
+            apply_object_ranking_signals(1.0, &agent, now)
+                > apply_object_ranking_signals(1.0, &inferred, now)
+        );
+
+        let mut corroborated = inferred.clone();
+        corroborated.support_count = 20;
+        assert!(
+            apply_object_ranking_signals(1.0, &corroborated, now)
+                > apply_object_ranking_signals(1.0, &inferred, now)
+        );
+        assert!(
+            apply_object_ranking_signals(0.9, &inferred, now)
+                > apply_object_ranking_signals(0.1, &corroborated, now)
+        );
+        assert_eq!(corroborated.similarity_score, Some(0.8));
+    }
+
+    #[test]
+    fn lexical_hybrid_and_filter_search_apply_deterministic_signals() {
+        let now = fixed_now();
+        let old = ranked_result(
+            "old",
+            crate::storage::OriginKind::Inferred,
+            Some("2020-01-01"),
+        );
+        let recent = ranked_result(
+            "recent",
+            crate::storage::OriginKind::Inferred,
+            Some("2025-12-31"),
+        );
+        let lexical = rank_lexical_only(vec![old.clone(), recent.clone()], 10, now);
+        assert_eq!(lexical[0].derived_object_id, "recent");
+        let hybrid = merge_results_at(vec![old.clone()], vec![recent.clone()], 10, now);
+        assert_eq!(hybrid[0].derived_object_id, "recent");
+        let mut inferred = ranked_result("inferred", crate::storage::OriginKind::Inferred, None);
+        inferred.score = None;
+        let mut explicit = ranked_result("explicit", crate::storage::OriginKind::Explicit, None);
+        explicit.score = None;
+        let filtered = rank_filter_only(vec![inferred, explicit], 10, now);
+        assert_eq!(filtered[0].derived_object_id, "explicit");
+        assert!(filtered.iter().all(|r| r.score.is_none()));
     }
 
     #[test]

@@ -80,6 +80,39 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "get_entity_context",
+            "description": "Retrieve cross-artifact context for a canonical entity, including supporting artifacts from oa_object_support and 1-hop typed ArchiveLink neighborhoods (memories, summaries, related entities).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "derived_object_id": { "type": "string", "description": "Exact derived_object_id of the canonical entity." },
+                    "entity_key": { "type": "string", "description": "Exact canonical entity_key (candidate_key) to resolve." },
+                    "query": { "type": "string", "description": "Entity name or search query used when ID and entity_key are not known." },
+                    "include_history": { "type": "boolean", "description": "When true, include invalidated links and superseded/rejected neighbor objects. Defaults to false." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT_CAP, "description": "Max items per section, default 20." }
+                },
+                "anyOf": [
+                    { "required": ["derived_object_id"] },
+                    { "required": ["entity_key"] },
+                    { "required": ["query"] }
+                ],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "get_topic_context",
+            "description": "Retrieve ranked cross-artifact context for a topic, combining matching canonical entities, memories, summaries, 1-hop typed ArchiveLink neighborhoods, and supporting artifacts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "description": "Topic or subject query to assemble context for." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT_CAP, "description": "Max items per section, default 20." }
+                },
+                "required": ["topic"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "store_memory",
             "description": "Store a memory from the current conversation into the archive brain. Works both standalone (creating/reusing a daily mcp_live session artifact) and attached to an existing artifact_id.",
             "inputSchema": {

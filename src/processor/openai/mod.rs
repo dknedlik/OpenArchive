@@ -18,8 +18,7 @@ pub(crate) use types::{
 
 pub struct OpenAiProcessorFactory {
     client: Arc<OpenAiClient>,
-    stage1_max_output_tokens: u32,
-    stage2_max_output_tokens: u32,
+    max_output_tokens: u32,
     repair_max_output_tokens: u32,
     heavy_model: String,
     fast_model: String,
@@ -30,10 +29,7 @@ impl OpenAiProcessorFactory {
         let client = Arc::new(OpenAiClient::new(&config).map_err(|err| err.to_string())?);
         Ok(Self {
             client,
-            stage1_max_output_tokens: config
-                .repair_max_output_tokens
-                .max(config.max_output_tokens),
-            stage2_max_output_tokens: config.max_output_tokens,
+            max_output_tokens: config.max_output_tokens,
             repair_max_output_tokens: config
                 .repair_max_output_tokens
                 .max(config.max_output_tokens),
@@ -52,8 +48,7 @@ impl OpenAiProcessorFactory {
         let fast_model = fast_model.into();
         Self {
             client: Arc::new(OpenAiClient::for_tests(client)),
-            stage1_max_output_tokens: 4000,
-            stage2_max_output_tokens: 4000,
+            max_output_tokens: 4000,
             repair_max_output_tokens: 4000,
             heavy_model,
             fast_model,
@@ -65,10 +60,8 @@ impl ArtifactProcessorFactory for OpenAiProcessorFactory {
     fn build(&self, _tier: EnrichmentTier) -> Result<Box<dyn ArtifactProcessor>, ProcessorError> {
         Ok(Box::new(ExtractionPipelineProcessor {
             client: self.client.clone(),
-            extract_model: self.heavy_model.clone(),
-            format_model: self.fast_model.clone(),
-            stage1_max_output_tokens: Some(self.stage1_max_output_tokens),
-            stage2_max_output_tokens: Some(self.stage2_max_output_tokens),
+            model: self.heavy_model.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
             repair_max_output_tokens: Some(self.repair_max_output_tokens),
             pipeline_name: "openai_extraction_pipeline",
             provider_name: "openai",
@@ -93,10 +86,8 @@ impl ArtifactProcessorFactory for OpenAiProcessorFactory {
     ) -> Result<Option<Box<dyn ArtifactBatchProcessor>>, ProcessorError> {
         let processor: Box<dyn ArtifactProcessor> = Box::new(ExtractionPipelineProcessor {
             client: self.client.clone(),
-            extract_model: self.heavy_model.clone(),
-            format_model: self.fast_model.clone(),
-            stage1_max_output_tokens: Some(self.stage1_max_output_tokens),
-            stage2_max_output_tokens: Some(self.stage2_max_output_tokens),
+            model: self.heavy_model.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
             repair_max_output_tokens: Some(self.repair_max_output_tokens),
             pipeline_name: "openai_extraction_pipeline",
             provider_name: "openai",
@@ -153,23 +144,6 @@ impl OpenAiClient {
 }
 
 impl InferenceClient for OpenAiClient {
-    fn complete_text(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-    ) -> Result<InferenceResult, ProcessorError> {
-        if let Some(delegate) = &self.delegate {
-            return delegate.complete_text(model, system_prompt, user_prompt);
-        }
-        self.complete_via_responses(
-            model,
-            system_prompt,
-            user_prompt,
-            &serde_json::json!({ "type": "text" }),
-        )
-    }
-
     fn complete_json(
         &self,
         model: &str,
@@ -181,30 +155,6 @@ impl InferenceClient for OpenAiClient {
             return delegate.complete_json(model, system_prompt, user_prompt, schema);
         }
         self.complete_via_responses(model, system_prompt, user_prompt, schema)
-    }
-
-    fn complete_text_with_max_output_tokens_override(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-        max_output_tokens: u32,
-    ) -> Result<InferenceResult, ProcessorError> {
-        if let Some(delegate) = &self.delegate {
-            return delegate.complete_text_with_max_output_tokens_override(
-                model,
-                system_prompt,
-                user_prompt,
-                max_output_tokens,
-            );
-        }
-        self.complete_via_responses_with_max_output_tokens(
-            model,
-            system_prompt,
-            user_prompt,
-            &serde_json::json!({ "type": "text" }),
-            max_output_tokens,
-        )
     }
 
     fn complete_json_with_max_output_tokens_override(
@@ -447,14 +397,14 @@ impl OpenAiClient {
             });
         }
 
-        let parsed: OpenRouterResponsesResponse =
-            serde_json::from_str(&response_text).map_err(|source| {
-                ProcessorError::ParseInferenceResponse {
-                    source,
-                    body_preview: preview(&response_text),
-                }
-            })?;
-
+        let parsed = parse_responses_body(&response_text)?;
+        if let Some(reason) = parsed.truncation_reason() {
+            return Err(ProcessorError::TruncatedInferenceOutput {
+                provider: "OpenAI",
+                reason: reason.to_string(),
+                detail: format!(" (max_output_tokens={max_output_tokens})"),
+            });
+        }
         let usage = parsed
             .usage
             .clone()
@@ -466,7 +416,6 @@ impl OpenAiClient {
                 detail: String::new(),
             });
         }
-
         Ok(InferenceResult {
             output_text: content,
             usage,
@@ -479,7 +428,6 @@ impl OpenAiClient {
         if self.reasoning_effort_override != OpenAiReasoningEffort::Auto {
             return Some(self.reasoning_effort_override);
         }
-
         let model = model.to_ascii_lowercase();
         if model.contains("gpt-5.4-mini") {
             return Some(OpenAiReasoningEffort::Medium);
@@ -499,7 +447,13 @@ impl OpenAiClient {
         if model.contains("gpt-5") {
             return Some(OpenAiReasoningEffort::Low);
         }
-
         None
     }
+}
+
+fn parse_responses_body(body: &str) -> Result<OpenRouterResponsesResponse, ProcessorError> {
+    serde_json::from_str(body).map_err(|source| ProcessorError::ParseInferenceResponse {
+        source,
+        body_preview: preview(body),
+    })
 }

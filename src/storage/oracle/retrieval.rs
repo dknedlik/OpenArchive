@@ -10,7 +10,7 @@ use crate::storage::retrieval_read_store::{
     ArtifactDetailReadStore, ArtifactDetailRecord, ArtifactDetailSegment, ArtifactDetailView,
     CrossArtifactReadStore, DerivedObjectLookupStore, DerivedObjectSearchResult,
     DerivedObjectSearchStore, GraphRelatedEntry, ObjectSearchFilters, SearchCandidateKind,
-    SearchFilters,
+    SearchFilters, SupportingArtifactSummary,
 };
 use crate::storage::{
     ArchiveLinkType, ArchiveRetrievalStore, ArtifactLinkRecord, ArtifactLinkType,
@@ -109,7 +109,8 @@ fn object_projection(artifact_id: &str) -> String {
     format!(
         "d.derived_object_id, {artifact_id} AS artifact_id, d.derived_object_type,
          d.origin_kind, d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
-         {} AS created_at, {} AS valid_from, {} AS valid_to, {} AS source_timestamp",
+         {} AS created_at, {} AS valid_from, {} AS valid_to, {} AS source_timestamp,
+         (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count",
         utc("d.created_at"),
         utc("d.valid_from"),
         utc("d.valid_to"),
@@ -137,6 +138,7 @@ fn decode_object(
         valid_from: get(row, 10)?,
         valid_to: get(row, 11)?,
         source_timestamp: get(row, 12)?,
+        support_count: get::<i64>(row, 13)?.max(0) as usize,
         score,
         similarity_score,
     })
@@ -157,16 +159,39 @@ const OBJECT_TOKEN_MATCH: &str = "
         WHERE INSTR(LOWER(c.tag_type), q.token) > 0 OR INSTR(LOWER(c.tag_value), q.token) > 0
     ))";
 
-fn search_tokens(query: &str) -> StorageResult<String> {
+fn search_tokens(query: &str) -> String {
+    const MAX_TOKEN_JSON_BYTES: usize = 3800;
     let mut seen = HashSet::new();
-    let tokens: Vec<String> = query
+    let mut json = String::from("[");
+    for term in query
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
-        .filter(|token| seen.insert(token.clone()))
-        .collect();
-    serde_json::to_string(&tokens)
-        .map_err(|err| invalid_write(format!("serialize Oracle search terms: {err}")))
+        .filter(|term| !term.is_empty())
+    {
+        // Lowercased alphanumeric text needs no JSON escaping.
+        let token_limit = MAX_TOKEN_JSON_BYTES - 4; // brackets and quotes
+        let mut token = String::new();
+        for ch in term.chars().flat_map(char::to_lowercase) {
+            if token.len() + ch.len_utf8() > token_limit {
+                break;
+            }
+            token.push(ch);
+        }
+        let separator = usize::from(json.len() > 1);
+        if json.len() + separator + token.len() + 3 > MAX_TOKEN_JSON_BYTES {
+            continue;
+        }
+        if !seen.insert(token.clone()) {
+            continue;
+        }
+        if separator > 0 {
+            json.push(',');
+        }
+        json.push('"');
+        json.push_str(&token);
+        json.push('"');
+    }
+    json.push(']');
+    json
 }
 
 fn token_count(matches: &str) -> String {
@@ -215,7 +240,7 @@ impl ArchiveSearchReadStore for OracleRetrievalReadStore {
             return Ok(Vec::new());
         }
 
-        let tokens = search_tokens(query_text)?;
+        let tokens = search_tokens(query_text);
         let literal = query_text.to_lowercase();
         let limit = sql_limit(limit)?;
         let source_type = filters.source_type.map(|value| value.as_str());
@@ -550,11 +575,116 @@ const EMBEDDING_JOIN: &str =
     "JOIN oa_derived_object_embedding e ON e.derived_object_id = d.derived_object_id";
 
 fn decode_similarity(row: &Row) -> StorageResult<DerivedObjectSearchResult> {
-    let similarity = get::<Option<f64>>(row, 13)?.map(|distance| (1.0 - distance).max(0.0) as f32);
+    let similarity = get::<Option<f64>>(row, 14)?.map(|distance| (1.0 - distance).max(0.0) as f32);
     decode_object(row, similarity, similarity)
 }
 
 impl DerivedObjectSearchStore for OracleRetrievalReadStore {
+    fn load_object_by_id(&self, id: &str) -> StorageResult<Option<DerivedObjectSearchResult>> {
+        <Self as DerivedObjectLookupStore>::load_object_by_id(self, id)
+    }
+    fn load_supporting_artifacts(
+        &self,
+        ids: &[String],
+        limit: usize,
+    ) -> StorageResult<Vec<SupportingArtifactSummary>> {
+        if ids.is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids.dedup();
+        let conn = db::connect(&self.config)?;
+        let mut grouped = std::collections::BTreeMap::<String, SupportingArtifactSummary>::new();
+        for chunk in ids.chunks(IN_LIST_CHUNK) {
+            let placeholders = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!(":id{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT s.derived_object_id, a.artifact_id, a.title, a.source_type, a.source_conversation_key, {}, {}, {}
+                 FROM oa_object_support s
+                 JOIN oa_artifact a ON a.artifact_id = s.artifact_id
+                 WHERE s.derived_object_id IN ({placeholders})
+                 UNION
+                 SELECT d.derived_object_id, a.artifact_id, a.title, a.source_type, a.source_conversation_key, {}, {}, {}
+                 FROM oa_derived_object d
+                 JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+                 WHERE d.derived_object_id IN ({placeholders}) AND d.artifact_id IS NOT NULL",
+                utc("a.started_at"),
+                utc("a.ended_at"),
+                utc("a.captured_at"),
+                utc("a.started_at"),
+                utc("a.ended_at"),
+                utc("a.captured_at"),
+            );
+            let names = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("id{i}"))
+                .collect::<Vec<_>>();
+            let binds = names
+                .iter()
+                .zip(chunk)
+                .map(|(name, s)| (name.as_str(), s as &dyn ToDbValue))
+                .collect::<Vec<_>>();
+            let rows = query(&conn, &sql, &binds, "load supporting artifacts", |r| {
+                Ok((
+                    get::<String>(r, 0)?,
+                    get::<String>(r, 1)?,
+                    get::<Option<String>>(r, 2)?,
+                    get::<String>(r, 3)?,
+                    get::<Option<String>>(r, 4)?,
+                    get::<Option<String>>(r, 5)?,
+                    get::<Option<String>>(r, 6)?,
+                    get::<Option<String>>(r, 7)?,
+                ))
+            })?;
+            for (oid, aid, title, st, path, start, end, captured) in rows {
+                let source =
+                    SourceType::parse(&st).ok_or_else(|| StorageError::InvalidSourceType {
+                        artifact_id: aid.clone(),
+                        value: st,
+                    })?;
+                let entry =
+                    grouped
+                        .entry(aid.clone())
+                        .or_insert_with(|| SupportingArtifactSummary {
+                            artifact_id: aid,
+                            title,
+                            source_type: source,
+                            note_path: path,
+                            started_at: start,
+                            ended_at: end,
+                            captured_at: captured,
+                            supporting_object_ids: vec![],
+                        });
+                entry.supporting_object_ids.push(oid)
+            }
+        }
+        let mut out = grouped.into_values().collect::<Vec<_>>();
+        for a in &mut out {
+            a.supporting_object_ids.sort();
+            a.supporting_object_ids.dedup()
+        }
+        out.sort_by(|a, b| {
+            b.ended_at
+                .as_ref()
+                .or(b.started_at.as_ref())
+                .or(b.captured_at.as_ref())
+                .cmp(
+                    &a.ended_at
+                        .as_ref()
+                        .or(a.started_at.as_ref())
+                        .or(a.captured_at.as_ref()),
+                )
+                .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
     fn search_objects(
         &self,
         filters: &ObjectSearchFilters,
@@ -565,7 +695,7 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
         }
         let limit = sql_limit(limit)?;
         let raw_query = filters.query.as_deref().map(str::trim).unwrap_or_default();
-        let tokens = search_tokens(raw_query)?;
+        let tokens = search_tokens(raw_query);
         if !raw_query.is_empty() && tokens == "[]" {
             return Ok(Vec::new());
         }
@@ -600,7 +730,7 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
         );
         let conn = db::connect(&self.config)?;
         query(&conn, &sql, &binds, "search derived objects", |row| {
-            decode_object(row, get(row, 13)?, None)
+            decode_object(row, get(row, 14)?, None)
         })
     }
 
@@ -981,5 +1111,25 @@ impl CrossArtifactReadStore for OracleRetrievalReadStore {
             "find related Oracle vectors",
             decode_similarity,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_tokens;
+
+    #[test]
+    fn search_tokens_respect_the_oracle_json_bind_byte_budget() {
+        let oversized = "界".repeat(2000);
+        let serialized = search_tokens(&format!("{oversized} overflow"));
+        assert_eq!(serialized.len(), 3799);
+        let tokens: Vec<String> = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(tokens, ["界".repeat(1265)]);
+
+        let large = "é".repeat(1893);
+        let serialized = search_tokens(&format!("A a {large} overflow 中"));
+        assert!(serialized.len() <= 3800);
+        let tokens: Vec<String> = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(tokens, ["a".to_string(), large, "中".to_string()]);
     }
 }

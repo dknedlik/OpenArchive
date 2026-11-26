@@ -138,13 +138,13 @@ struct GeminiResponsePart {
 #[serde(rename_all = "camelCase")]
 pub(super) struct GeminiUsageMetadata {
     #[serde(default)]
-    prompt_token_count: Option<u64>,
+    pub(super) prompt_token_count: Option<u64>,
     #[serde(default)]
-    candidates_token_count: Option<u64>,
+    pub(super) candidates_token_count: Option<u64>,
     #[serde(default)]
     total_token_count: Option<u64>,
     #[serde(default)]
-    thoughts_token_count: Option<u64>,
+    pub(super) thoughts_token_count: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -183,14 +183,22 @@ pub(super) struct GeminiBatchRequestMetadata {
     pub(super) key: String,
 }
 
+#[derive(Debug)]
+pub(crate) struct GeminiBatchEntryResult {
+    pub(crate) key: String,
+    pub(crate) outcome: Result<GeminiBatchSuccess, super::ProcessorError>,
+}
+
 #[derive(Debug, Clone)]
-pub(crate) struct GeminiBatchResult {
-    pub(super) key: String,
-    pub(super) output_text: String,
+pub(crate) struct GeminiBatchSuccess {
+    pub(crate) output_text: String,
+    pub(crate) usage: Option<InferenceUsage>,
 }
 
 impl GeminiBatchJob {
-    pub(crate) fn inline_results(&self) -> Result<Vec<GeminiBatchResult>, super::ProcessorError> {
+    pub(crate) fn inline_results(
+        &self,
+    ) -> Result<Vec<GeminiBatchEntryResult>, super::ProcessorError> {
         let response_group = self
             .dest
             .as_ref()
@@ -204,9 +212,9 @@ impl GeminiBatchJob {
             &response_group.inline_entries
         };
 
-        responses
+        Ok(responses
             .iter()
-            .map(|entry| {
+            .filter_map(|entry| {
                 let key = entry
                     .key
                     .clone()
@@ -216,25 +224,39 @@ impl GeminiBatchJob {
                             .as_ref()
                             .and_then(|metadata| metadata.key.clone())
                     })
-                    .ok_or_else(|| super::ProcessorError::Message {
-                        message: "Gemini batch response missing request key".to_string(),
-                    })?;
-                let response =
-                    entry
-                        .response
-                        .as_ref()
-                        .ok_or_else(|| super::ProcessorError::Message {
-                            message: format!("Gemini batch response {key} missing output"),
-                        })?;
-                let output_text = response.flatten_text().ok_or_else(|| {
-                    super::ProcessorError::EmptyInferenceContent {
-                        provider: "Gemini batch",
-                        detail: format!(" (request_key={key})"),
+                    .filter(|key| !key.trim().is_empty())?;
+                let outcome = if let Some(error) = &entry.error {
+                    Err(super::batch_rpc_error(&format!("request {key}"), error))
+                } else if let Some(response) = &entry.response {
+                    if response
+                        .primary_finish_reason()
+                        .is_some_and(|reason| reason.eq_ignore_ascii_case("MAX_TOKENS"))
+                    {
+                        Err(super::ProcessorError::TruncatedInferenceOutput {
+                            provider: "Gemini batch",
+                            reason: "MAX_TOKENS".to_string(),
+                            detail: format!(" (request_key={key})"),
+                        })
+                    } else if let Some(output_text) = response.flatten_text() {
+                        let usage = response
+                            .usage_metadata
+                            .clone()
+                            .and_then(InferenceUsage::from_gemini_usage);
+                        Ok(GeminiBatchSuccess { output_text, usage })
+                    } else {
+                        Err(super::ProcessorError::EmptyInferenceContent {
+                            provider: "Gemini batch",
+                            detail: format!(" (request_key={key})"),
+                        })
                     }
-                })?;
-                Ok(GeminiBatchResult { key, output_text })
+                } else {
+                    Err(super::ProcessorError::Message {
+                        message: format!("Gemini batch response {key} missing output"),
+                    })
+                };
+                Some(GeminiBatchEntryResult { key, outcome })
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -260,6 +282,8 @@ pub struct GeminiInlinedResponseEntry {
     pub metadata: Option<GeminiInlinedResponseMetadata>,
     #[serde(default)]
     response: Option<GeminiGenerateContentResponse>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -276,11 +300,16 @@ pub(super) struct GeminiBatchOperation {
     pub(super) metadata: Option<GeminiBatchOperationMetadata>,
     #[serde(default)]
     pub(super) response: Option<GeminiBatchOperationResponse>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 impl GeminiBatchOperation {
-    pub(super) fn into_batch_job(self) -> GeminiBatchJob {
-        GeminiBatchJob {
+    pub(super) fn into_batch_job(self) -> Result<GeminiBatchJob, super::ProcessorError> {
+        if let Some(error) = &self.error {
+            return Err(super::batch_rpc_error(&self.name, error));
+        }
+        Ok(GeminiBatchJob {
             name: self.name,
             state: self
                 .metadata
@@ -308,7 +337,7 @@ impl GeminiBatchOperation {
                     .and_then(|dest| dest.inlined_responses)
                     .or(response.inlined_responses),
             }),
-        }
+        })
     }
 }
 

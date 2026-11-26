@@ -951,10 +951,12 @@ fn object_reconcile_links_sibling_memories_within_same_mcp_live_session() {
 
     // Seed a second active sibling memory in the SAME live session artifact with the
     // exact same candidate_key (e.g. written concurrently or imported) and enqueue ObjectReconcile.
-    let m1_loaded = read_store
-        .load_object_by_id("mem-sib-1")
-        .expect("load m1")
-        .expect("m1 exists");
+    let m1_loaded = open_archive::storage::DerivedObjectLookupStore::load_object_by_id(
+        &*read_store,
+        "mem-sib-1",
+    )
+    .expect("load m1")
+    .expect("m1 exists");
     let shared_key = m1_loaded.candidate_key.expect("m1 candidate_key");
     {
         let conn = open_archive::db::connect(&db.config).expect("connect");
@@ -1816,4 +1818,97 @@ fn archive_search_and_detail_read_imported_note_metadata_and_links() {
         .load_artifact_detail("missing-artifact", false)
         .unwrap()
         .is_none());
+}
+
+#[test]
+#[ignore = "requires disposable Oracle 26ai schema and OA_ORACLE_INTEGRATION_TESTS=1"]
+fn oracle_subject_context_and_support_count_parity() {
+    use open_archive::app::subject_context::{
+        EntityContextRequest, SubjectContextService, TopicContextRequest,
+    };
+    use open_archive::storage::WritebackStore;
+
+    let db = OracleContractDb::reset();
+    let art_a = seed_imported_artifact(&db.config, "subj-a");
+    let art_b = seed_imported_artifact(&db.config, "subj-b");
+    let wb_store = Arc::new(OracleWritebackStore::new(db.config.clone()));
+    let wb = WritebackService::with_options(wb_store.clone(), WritebackOptions::default());
+    let read_store = Arc::new(OracleRetrievalReadStore::new(db.config.clone()));
+
+    let ent = wb
+        .store_entity(NewAgentEntity {
+            derived_object_id: "ent-oracle-cobalt-a".to_string(),
+            artifact_id: Some(art_a.clone()),
+            title: "CobaltOracle".to_string(),
+            body_text: "CobaltOracle canonical entity.".to_string(),
+            entity_type: "project".to_string(),
+            candidate_key: Some("entity:project:cobaltoracle".to_string()),
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("store entity A");
+    wb.store_entity(NewAgentEntity {
+        derived_object_id: "ent-oracle-cobalt-b".to_string(),
+        artifact_id: Some(art_b.clone()),
+        title: "CobaltOracle".to_string(),
+        body_text: "CobaltOracle canonical entity corroborated.".to_string(),
+        entity_type: "project".to_string(),
+        candidate_key: Some("entity:project:cobaltoracle".to_string()),
+        contributed_by: Some("test".to_string()),
+    })
+    .expect("store entity B");
+
+    let mem = wb
+        .store_memory(NewAgentMemory {
+            derived_object_id: "mem-oracle-cobalt".to_string(),
+            artifact_id: Some(art_b.clone()),
+            session_key: None,
+            title: "CobaltOracle fact".to_string(),
+            body_text: "CobaltOracle uses pure Rust oracledb.".to_string(),
+            memory_type: "project_fact".to_string(),
+            candidate_key: None,
+            supersedes_object_id: None,
+            valid_from: None,
+            valid_to: None,
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("store memory");
+
+    wb_store
+        .store_archive_link(&NewArchiveLink {
+            archive_link_id: "lnk-oracle-about".to_string(),
+            source_object_id: mem.derived_object_id.clone(),
+            target_object_id: ent.derived_object_id.clone(),
+            link_type: ArchiveLinkType::About,
+            predicate: Some("about".to_string()),
+            confidence_score: Some(0.9),
+            rationale: None,
+            valid_from: None,
+            valid_to: None,
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("store link");
+
+    let svc = SubjectContextService::new(read_store, None);
+    let ctx = svc
+        .get_entity_context(EntityContextRequest {
+            entity_key: Some("entity:project:cobaltoracle".to_string()),
+            include_history: false,
+            limit: 20,
+            ..Default::default()
+        })
+        .expect("oracle entity context");
+    assert!(ctx.found);
+    assert_eq!(ctx.entity.as_ref().unwrap().support_count, 2);
+    assert_eq!(ctx.memories.len(), 1);
+    assert_eq!(ctx.supporting_artifacts.len(), 2);
+
+    let topic = svc
+        .get_topic_context(TopicContextRequest {
+            topic: "CobaltOracle".to_string(),
+            limit: 20,
+        })
+        .expect("oracle topic context");
+    assert!(!topic.entities.is_empty());
+    assert!(!topic.memories.is_empty());
+    assert_eq!(topic.supporting_artifacts.len(), 2);
 }

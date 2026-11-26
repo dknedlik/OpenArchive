@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 
+use crate::app::subject_context::{EntityContextRequest, TopicContextRequest};
 use crate::app::{artifact_detail, context_pack, search, ArchiveApplication};
 use crate::storage::types::{ArtifactListFilters, TimelineFilters};
 use crate::storage::{
@@ -64,6 +65,121 @@ pub(in crate::mcp::tools) fn handle_search_archive(
             tool_success(serde_json::to_value(response).expect("search response serializable"))
         }
         Err(err) => tool_error("internal_error", &err.to_string()),
+    }
+}
+
+pub(in crate::mcp::tools) fn handle_get_entity_context(
+    app: &ArchiveApplication,
+    args: &Value,
+) -> Value {
+    let id = args
+        .get("derived_object_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let key = args
+        .get("entity_key")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let query = args.get("query").and_then(Value::as_str).map(str::to_owned);
+    if ![id.as_deref(), key.as_deref(), query.as_deref()]
+        .iter()
+        .any(|v| v.is_some_and(|s| !s.trim().is_empty()))
+    {
+        return tool_error(
+            "invalid_params",
+            "get_entity_context requires derived_object_id, entity_key, or query",
+        );
+    }
+    let service = match app.require_subject_context() {
+        Ok(s) => s,
+        Err(e) => return tool_storage_error(&e),
+    };
+    let request = EntityContextRequest {
+        derived_object_id: id,
+        entity_key: key,
+        query,
+        include_history: args
+            .get("include_history")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(20)
+            .clamp(1, 50),
+    };
+    match service.get_entity_context(request) {
+        Ok(mut response) => {
+            for body in response
+                .entity
+                .iter_mut()
+                .chain(&mut response.alternate_entities)
+                .filter_map(|entity| entity.body_text.as_mut())
+            {
+                truncate_body_excerpt(body, MAX_RELATED_BODY_EXCERPT_CHARS);
+            }
+            for e in response
+                .memories
+                .iter_mut()
+                .chain(&mut response.summaries)
+                .chain(&mut response.related_entities)
+            {
+                if let Some(body) = e.body_text.as_mut() {
+                    truncate_body_excerpt(body, MAX_RELATED_BODY_EXCERPT_CHARS)
+                }
+            }
+            tool_success(serde_json::to_value(response).expect("entity context serializable"))
+        }
+        Err(e) => tool_error("internal_error", &e.to_string()),
+    }
+}
+pub(in crate::mcp::tools) fn handle_get_topic_context(
+    app: &ArchiveApplication,
+    args: &Value,
+) -> Value {
+    let topic = match args.get("topic").and_then(Value::as_str) {
+        Some(t) if !t.trim().is_empty() => t.to_string(),
+        _ => {
+            return tool_error(
+                "invalid_params",
+                "get_topic_context requires a non-blank topic",
+            )
+        }
+    };
+    let service = match app.require_subject_context() {
+        Ok(s) => s,
+        Err(e) => return tool_storage_error(&e),
+    };
+    let request = TopicContextRequest {
+        topic,
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(20)
+            .clamp(1, 50),
+    };
+    match service.get_topic_context(request) {
+        Ok(mut response) => {
+            for body in response
+                .entities
+                .iter_mut()
+                .chain(&mut response.memories)
+                .chain(&mut response.summaries)
+                .filter_map(|object| object.body_text.as_mut())
+                .chain(
+                    response
+                        .links
+                        .iter_mut()
+                        .filter_map(|link| link.body_text.as_mut()),
+                )
+            {
+                truncate_body_excerpt(body, MAX_RELATED_BODY_EXCERPT_CHARS);
+            }
+            tool_success(serde_json::to_value(response).expect("topic context serializable"))
+        }
+        Err(e) => tool_error("internal_error", &e.to_string()),
     }
 }
 
@@ -230,6 +346,7 @@ pub(in crate::mcp::tools) fn handle_search_objects(
                         "valid_from": r.valid_from,
                         "valid_to": r.valid_to,
                         "source_timestamp": r.source_timestamp,
+                    "support_count": r.support_count,
                         "score": r.score,
                         "similarity_score": r.similarity_score,
                     })

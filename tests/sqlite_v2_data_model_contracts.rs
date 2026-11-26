@@ -289,6 +289,110 @@ fn canonical_entity_keeps_stable_id_and_inbound_edges_across_updates() {
 }
 
 #[test]
+fn search_read_models_report_distinct_supporting_artifact_counts() {
+    let db = TempSqliteDb::create("support_counts");
+    let art_a = seed_imported_artifact(&db.config, "support-a");
+    let art_b = seed_imported_artifact(&db.config, "support-b");
+    let store = SqliteDerivedMetadataStore::new(db.config.clone());
+    let reader = SqliteRetrievalReadStore::new(db.config.clone());
+    for (suffix, artifact) in [("a", &art_a), ("b", &art_b)] {
+        let run_id = format!("support-run-{suffix}");
+        store
+            .write_derivation_attempt(WriteDerivationAttempt {
+                run: NewDerivationRun {
+                    derivation_run_id: run_id.clone(),
+                    artifact_id: Some(artifact.clone()),
+                    job_id: None,
+                    run_type: DerivationRunType::ArtifactReconciliation,
+                    pipeline_name: "test".into(),
+                    pipeline_version: "v2".into(),
+                    provider_name: None,
+                    model_name: None,
+                    prompt_version: None,
+                    run_status: DerivationRunStatus::Completed,
+                    input_scope_type: InputScopeType::Artifact,
+                    input_scope_json: "{}".into(),
+                    started_at: open_archive::SourceTimestamp::parse_rfc3339(
+                        "2026-11-25T10:00:00Z",
+                    )
+                    .unwrap(),
+                    completed_at: None,
+                    error_message: None,
+                },
+                objects: vec![WriteDerivedObject {
+                    object: NewDerivedObject {
+                        derived_object_id: "ent-support-shared".into(),
+                        artifact_id: None,
+                        derivation_run_id: run_id.clone(),
+                        origin_kind: OriginKind::Inferred,
+                        object_status: ObjectStatus::Active,
+                        confidence_score: Some(0.9),
+                        confidence_label: Some("high".into()),
+                        scope_type: ScopeType::Global,
+                        scope_id: "entity:support:project".into(),
+                        valid_from: None,
+                        valid_to: None,
+                        payload: DerivedObjectPayload::Entity {
+                            title: Some("SupportCountUnique".into()),
+                            body_text: "distinct support count test".into(),
+                            object_json: EntityObjectJson {
+                                candidate_key: "entity:support:project".into(),
+                                entity_type: "project".into(),
+                            },
+                        },
+                    },
+                }],
+                supports: vec![NewObjectSupport {
+                    support_id: format!("support-{suffix}"),
+                    derived_object_id: "ent-support-shared".into(),
+                    artifact_id: artifact.clone(),
+                    derivation_run_id: run_id,
+                    segment_id: None,
+                    origin_kind: OriginKind::Inferred,
+                }],
+                superseded_object_ids: Vec::new(),
+                archive_links: Vec::new(),
+                embed_job: None,
+            })
+            .expect("write support derivation");
+    }
+    let found = reader
+        .search_objects(
+            &ObjectSearchFilters {
+                query: Some("SupportCountUnique".into()),
+                ..Default::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(
+        found
+            .iter()
+            .find(|r| r.derived_object_id == "ent-support-shared")
+            .unwrap()
+            .support_count,
+        2
+    );
+    let loaded = reader
+        .load_active_objects_by_ids(&["ent-support-shared".into()])
+        .unwrap();
+    assert_eq!(loaded[0].support_count, 2);
+    let conn = open_archive::sqlite_db::connect(&db.config).unwrap();
+    conn.execute(
+        "DELETE FROM oa_object_support WHERE support_id = ?1",
+        ["support-a"],
+    )
+    .unwrap();
+    assert_eq!(
+        reader
+            .load_active_objects_by_ids(&["ent-support-shared".into()])
+            .unwrap()[0]
+            .support_count,
+        1
+    );
+}
+
+#[test]
 fn atomic_live_memory_writeback_gating_and_job_enqueue() {
     let db = TempSqliteDb::create("live_wb");
     let wb_store = Arc::new(SqliteWritebackStore::new(db.config.clone()));
@@ -923,10 +1027,12 @@ fn object_reconcile_links_sibling_memories_within_same_mcp_live_session() {
 
     // Seed a second active sibling memory in the SAME live session artifact with the
     // exact same candidate_key (e.g. written concurrently or imported) and enqueue ObjectReconcile.
-    let m1_loaded = read_store
-        .load_object_by_id("mem-sib-1")
-        .expect("load m1")
-        .expect("m1 exists");
+    let m1_loaded = open_archive::storage::DerivedObjectLookupStore::load_object_by_id(
+        &*read_store,
+        "mem-sib-1",
+    )
+    .expect("load m1")
+    .expect("m1 exists");
     let shared_key = m1_loaded.candidate_key.expect("m1 candidate_key");
     {
         let conn = open_archive::sqlite_db::connect(&db.config).expect("connect");
@@ -1490,4 +1596,202 @@ fn archive_search_surfaces_all_global_entities_and_context_pack_discovers_other_
         pack.related_objects.iter().all(|r| r.artifact_id.is_some()),
         "context pack should not self-echo canonical entity with artifact_id = None"
     );
+}
+
+#[test]
+fn subject_context_retrieves_entity_and_topic_across_artifacts_with_history() {
+    use open_archive::app::subject_context::{
+        EntityContextRequest, SubjectContextService, TopicContextRequest,
+    };
+    use open_archive::storage::WritebackStore;
+
+    let db = TempSqliteDb::create("subject_ctx");
+    let art_a = seed_imported_artifact(&db.config, "subj-a");
+    let art_b = seed_imported_artifact(&db.config, "subj-b");
+    let wb_store = Arc::new(SqliteWritebackStore::new(db.config.clone()));
+    let wb = WritebackService::with_options(wb_store.clone(), WritebackOptions::default());
+    let read_store = Arc::new(SqliteRetrievalReadStore::new(db.config.clone()));
+
+    let ent_primary = wb
+        .store_entity(NewAgentEntity {
+            derived_object_id: "ent-cobalt-primary".to_string(),
+            artifact_id: Some(art_a.clone()),
+            title: "CobaltEngine".to_string(),
+            body_text: "Core CobaltEngine distributed runtime.".to_string(),
+            entity_type: "project".to_string(),
+            candidate_key: Some("entity:project:cobaltengine".to_string()),
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("store primary entity on A");
+    let ent_primary_b = wb
+        .store_entity(NewAgentEntity {
+            derived_object_id: "ent-cobalt-primary-b".to_string(),
+            artifact_id: Some(art_b.clone()),
+            title: "CobaltEngine".to_string(),
+            body_text: "Core CobaltEngine distributed runtime updated.".to_string(),
+            entity_type: "project".to_string(),
+            candidate_key: Some("entity:project:cobaltengine".to_string()),
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("add support from B");
+    assert_eq!(
+        ent_primary.derived_object_id,
+        ent_primary_b.derived_object_id
+    );
+
+    let ent_dep = wb
+        .store_entity(NewAgentEntity {
+            derived_object_id: "ent-cobalt-storage".to_string(),
+            artifact_id: Some(art_b.clone()),
+            title: "CobaltStorage".to_string(),
+            body_text: "CobaltEngine storage backend.".to_string(),
+            entity_type: "system".to_string(),
+            candidate_key: Some("entity:system:cobaltstorage".to_string()),
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("store dependency entity");
+
+    let old_mem = wb
+        .store_memory(NewAgentMemory {
+            derived_object_id: "mem-cobalt-old".to_string(),
+            artifact_id: Some(art_a.clone()),
+            session_key: None,
+            title: "CobaltEngine v1 transport".to_string(),
+            body_text: "CobaltEngine initially used raw TCP.".to_string(),
+            memory_type: "project_fact".to_string(),
+            candidate_key: None,
+            supersedes_object_id: None,
+            valid_from: None,
+            valid_to: None,
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("store old memory");
+    wb_store
+        .store_archive_link(&NewArchiveLink {
+            archive_link_id: format!(
+                "lnk-{}-{}",
+                old_mem.derived_object_id, ent_primary.derived_object_id
+            ),
+            source_object_id: old_mem.derived_object_id.clone(),
+            target_object_id: ent_primary.derived_object_id.clone(),
+            link_type: ArchiveLinkType::About,
+            predicate: Some("about".to_string()),
+            confidence_score: Some(0.95),
+            rationale: None,
+            valid_from: None,
+            valid_to: None,
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("link old memory before superseding");
+    let new_mem = wb
+        .store_memory(NewAgentMemory {
+            derived_object_id: "mem-cobalt-new".to_string(),
+            artifact_id: Some(art_b.clone()),
+            session_key: None,
+            title: "CobaltEngine v2 transport".to_string(),
+            body_text: "CobaltEngine migrated to QUIC transport.".to_string(),
+            memory_type: "decision".to_string(),
+            candidate_key: None,
+            supersedes_object_id: Some(old_mem.derived_object_id.clone()),
+            valid_from: None,
+            valid_to: None,
+            contributed_by: Some("test".to_string()),
+        })
+        .expect("store replacement memory");
+
+    for (src, dst, link_type, pred) in [
+        (
+            new_mem.derived_object_id.as_str(),
+            ent_primary.derived_object_id.as_str(),
+            ArchiveLinkType::About,
+            "about",
+        ),
+        (
+            ent_primary.derived_object_id.as_str(),
+            ent_dep.derived_object_id.as_str(),
+            ArchiveLinkType::DependsOn,
+            "depends_on",
+        ),
+    ] {
+        wb_store
+            .store_archive_link(&NewArchiveLink {
+                archive_link_id: format!("lnk-{src}-{dst}"),
+                source_object_id: src.to_string(),
+                target_object_id: dst.to_string(),
+                link_type,
+                predicate: Some(pred.to_string()),
+                confidence_score: Some(0.95),
+                rationale: None,
+                valid_from: None,
+                valid_to: None,
+                contributed_by: Some("test".to_string()),
+            })
+            .expect("store archive link");
+    }
+
+    let svc = SubjectContextService::new(read_store, None);
+
+    let active_ctx = svc
+        .get_entity_context(EntityContextRequest {
+            entity_key: Some("entity:project:cobaltengine".to_string()),
+            include_history: false,
+            limit: 20,
+            ..Default::default()
+        })
+        .expect("active entity context");
+    assert!(active_ctx.found);
+    let entity = active_ctx.entity.as_ref().unwrap();
+    assert_eq!(entity.derived_object_id, ent_primary.derived_object_id);
+    assert_eq!(entity.support_count, 2);
+    assert_eq!(active_ctx.supporting_artifacts.len(), 2);
+    assert_eq!(active_ctx.memories.len(), 1);
+    assert_eq!(
+        active_ctx.memories[0].derived_object_id,
+        new_mem.derived_object_id
+    );
+    assert_eq!(active_ctx.related_entities.len(), 1);
+    assert_eq!(
+        active_ctx.related_entities[0].derived_object_id,
+        ent_dep.derived_object_id
+    );
+    assert_eq!(
+        active_ctx.related_entities[0].direction,
+        Some(LinkDirection::Outgoing)
+    );
+    assert_eq!(
+        active_ctx.related_entities[0].link_type,
+        Some(ArchiveLinkType::DependsOn)
+    );
+
+    let history_ctx = svc
+        .get_entity_context(EntityContextRequest {
+            derived_object_id: Some(ent_primary.derived_object_id.clone()),
+            include_history: true,
+            limit: 20,
+            ..Default::default()
+        })
+        .expect("history entity context");
+    assert_eq!(history_ctx.memories.len(), 2);
+    assert!(history_ctx
+        .memories
+        .iter()
+        .any(|m| m.derived_object_id == old_mem.derived_object_id
+            && m.object_status == ObjectStatus::Superseded));
+
+    let topic_ctx = svc
+        .get_topic_context(TopicContextRequest {
+            topic: "CobaltEngine".to_string(),
+            limit: 20,
+        })
+        .expect("topic context");
+    assert!(topic_ctx
+        .entities
+        .iter()
+        .any(|e| e.derived_object_id == ent_primary.derived_object_id));
+    assert!(topic_ctx
+        .memories
+        .iter()
+        .any(|m| m.derived_object_id == new_mem.derived_object_id));
+    assert!(!topic_ctx.links.is_empty());
+    assert_eq!(topic_ctx.supporting_artifacts.len(), 2);
 }

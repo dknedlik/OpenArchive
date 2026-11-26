@@ -8,19 +8,17 @@ use crate::domain::ParticipantRole;
 use crate::storage::types::ScopeType;
 
 use super::pipeline::{
-    canonicalize_entity_type, cleanup_artifact_processor_output, normalize_candidate_key_text,
-    normalize_optional_text,
+    build_truncation_retry_prompt, canonicalize_entity_type, cleanup_artifact_processor_output,
+    normalize_candidate_key_text, normalize_optional_text,
 };
 use super::*;
 
-pub(crate) const EXTRACTION_PIPELINE_PROMPT_VERSION: &str = "extraction-pipeline-v1";
+pub(crate) const EXTRACTION_PIPELINE_PROMPT_VERSION: &str = "extraction-pipeline-v2";
 
 pub(crate) struct ExtractionPipelineProcessor {
     pub(crate) client: Arc<dyn InferenceClient>,
-    pub(crate) extract_model: String,
-    pub(crate) format_model: String,
-    pub(crate) stage1_max_output_tokens: Option<u32>,
-    pub(crate) stage2_max_output_tokens: Option<u32>,
+    pub(crate) model: String,
+    pub(crate) max_output_tokens: Option<u32>,
     pub(crate) repair_max_output_tokens: Option<u32>,
     pub(crate) pipeline_name: &'static str,
     pub(crate) provider_name: &'static str,
@@ -32,32 +30,21 @@ impl ArtifactProcessor for ExtractionPipelineProcessor {
         input: &ArtifactProcessorInput,
     ) -> Result<ArtifactProcessorOutput, ProcessorError> {
         validate_input(input)?;
-        let stage1_user_prompt = build_stage1_user_prompt(input)?;
-        let stage1_result = match self.stage1_max_output_tokens {
-            Some(max_output_tokens) => self.client.complete_text_with_max_output_tokens_override(
-                &self.extract_model,
-                stage1_system_prompt(),
-                &stage1_user_prompt,
-                max_output_tokens,
-            )?,
-            None => self.client.complete_text(
-                &self.extract_model,
-                stage1_system_prompt(),
-                &stage1_user_prompt,
-            )?,
-        };
-
-        let stage2_user_prompt = build_stage2_user_prompt(input, &stage1_result.output_text);
-        match self.process_stage2(input, &stage1_result, &stage2_user_prompt) {
+        let user_prompt = build_extraction_user_prompt(input)?;
+        match self.extract_once(input, &user_prompt, self.max_output_tokens) {
             Ok(output) => Ok(output),
             Err(error) if should_retry_with_repair(&error) => {
-                let repair_prompt = build_repair_prompt(&stage2_user_prompt, &error);
-                self.process_stage2_with_limit(
-                    input,
-                    &stage1_result,
-                    &repair_prompt,
-                    self.repair_max_output_tokens,
-                )
+                let prompt = build_repair_prompt(&user_prompt, &error);
+                self.extract_once(input, &prompt, self.repair_max_output_tokens)
+            }
+            Err(error @ ProcessorError::TruncatedInferenceOutput { .. }) => {
+                if matches!((self.max_output_tokens, self.repair_max_output_tokens), (Some(initial), Some(repair)) if repair > initial)
+                {
+                    let prompt = build_truncation_retry_prompt(&user_prompt, &error);
+                    self.extract_once(input, &prompt, self.repair_max_output_tokens)
+                } else {
+                    Err(error)
+                }
             }
             Err(error) => Err(error),
         }
@@ -65,56 +52,36 @@ impl ArtifactProcessor for ExtractionPipelineProcessor {
 }
 
 impl ExtractionPipelineProcessor {
-    fn process_stage2(
+    fn extract_once(
         &self,
         input: &ArtifactProcessorInput,
-        stage1_result: &InferenceResult,
-        stage2_user_prompt: &str,
+        user_prompt: &str,
+        max_tokens: Option<u32>,
     ) -> Result<ArtifactProcessorOutput, ProcessorError> {
-        self.process_stage2_with_limit(
-            input,
-            stage1_result,
-            stage2_user_prompt,
-            self.stage2_max_output_tokens,
-        )
-    }
-
-    fn process_stage2_with_limit(
-        &self,
-        input: &ArtifactProcessorInput,
-        stage1_result: &InferenceResult,
-        stage2_user_prompt: &str,
-        max_output_tokens: Option<u32>,
-    ) -> Result<ArtifactProcessorOutput, ProcessorError> {
-        let stage2_result = match max_output_tokens {
-            Some(max_output_tokens) => self.client.complete_json_with_max_output_tokens_override(
-                &self.format_model,
-                stage2_system_prompt(),
-                stage2_user_prompt,
-                &stage2_schema(),
-                max_output_tokens,
+        let schema = extraction_output_schema_wrapper();
+        let result = match max_tokens {
+            Some(max_tokens) => self.client.complete_json_with_max_output_tokens_override(
+                &self.model,
+                extraction_system_prompt(),
+                user_prompt,
+                &schema,
+                max_tokens,
             )?,
             None => self.client.complete_json(
-                &self.format_model,
-                stage2_system_prompt(),
-                stage2_user_prompt,
-                &stage2_schema(),
+                &self.model,
+                extraction_system_prompt(),
+                user_prompt,
+                &schema,
             )?,
         };
-        let output = parse_extraction_pipeline_output(input, &stage2_result.output_text)
-            .map_err(|err| attach_output_preview(err, &stage2_result.output_text))?;
-        let output = cleanup_artifact_processor_output(output);
-
-        Ok(ArtifactProcessorOutput {
-            pipeline_name: self.pipeline_name.to_string(),
-            pipeline_version: "v1".to_string(),
-            provider_name: Some(self.provider_name.to_string()),
-            model_name: Some(format!("{} -> {}", self.extract_model, self.format_model)),
-            prompt_version: Some(EXTRACTION_PIPELINE_PROMPT_VERSION.to_string()),
-            usage: combine_usage(stage1_result.usage.clone(), stage2_result.usage),
-            importance_score: estimate_importance_score(&output),
-            ..output
-        })
+        finalize_extraction_output(
+            input,
+            &result.output_text,
+            result.usage,
+            self.pipeline_name,
+            self.provider_name,
+            &self.model,
+        )
     }
 }
 
@@ -187,34 +154,6 @@ impl ArtifactBatchProcessor for SequentialArtifactBatchProcessor {
     }
 }
 
-fn combine_usage(
-    stage1: Option<InferenceUsage>,
-    stage2: Option<InferenceUsage>,
-) -> Option<InferenceUsage> {
-    match (stage1, stage2) {
-        (None, None) => None,
-        (Some(usage), None) | (None, Some(usage)) => Some(usage),
-        (Some(left), Some(right)) => Some(InferenceUsage {
-            input_tokens: sum_optional(left.input_tokens, right.input_tokens),
-            output_tokens: sum_optional(left.output_tokens, right.output_tokens),
-            reasoning_tokens: sum_optional(left.reasoning_tokens, right.reasoning_tokens),
-            total_tokens: sum_optional(left.total_tokens, right.total_tokens),
-            reported_cost_micros: sum_optional(
-                left.reported_cost_micros,
-                right.reported_cost_micros,
-            ),
-        }),
-    }
-}
-
-fn sum_optional(left: Option<u64>, right: Option<u64>) -> Option<u64> {
-    match (left, right) {
-        (None, None) => None,
-        (Some(value), None) | (None, Some(value)) => Some(value),
-        (Some(left), Some(right)) => Some(left.saturating_add(right)),
-    }
-}
-
 fn estimate_importance_score(output: &ArtifactProcessorOutput) -> u8 {
     if output.memories.is_empty()
         && output.entities.is_empty()
@@ -237,7 +176,9 @@ fn estimate_importance_score(output: &ArtifactProcessorOutput) -> u8 {
     5
 }
 
-fn build_stage1_user_prompt(input: &ArtifactProcessorInput) -> Result<String, ProcessorError> {
+pub(crate) fn build_extraction_user_prompt(
+    input: &ArtifactProcessorInput,
+) -> Result<String, ProcessorError> {
     #[derive(Serialize)]
     struct PromptParticipant<'a> {
         participant_id: &'a str,
@@ -351,100 +292,38 @@ fn render_artifact_text(input: &ArtifactProcessorInput) -> String {
     lines.join("\n\n")
 }
 
-fn stage1_system_prompt() -> &'static str {
-    "You are OpenArchive's extraction engine. Read the artifact and identify the highest-value things that should be retrievable later.
-
-Write extraction notes in plain text, not JSON.
-
-Use these top-level headings exactly:
-Summary
-Classifications
-Memories
-Entities
-Relationships
-
-General rules:
-- Be accurate and conservative. Do not add unsupported claims.
-- Do not use segment references or citations.
-- Prefer fewer, higher-value extractions over exhaustive enumeration.
-- Do not repeat yourself across memories, entities, or relationships.
-- Keep memories non-overlapping. If two candidate memories describe the same underlying fact, decision, policy, history, or theme, merge them into one stronger memory.
-- Split memories only when the facts are independently durable and would be useful to retrieve separately later.
-- For reference documents, specifications, engineering rules, and similar non-personal documents, keep only the most durable facts and the most important named systems or technologies.
-- For reference documents, do not convert each section, heading, implementation detail, or list item into a separate memory. Prefer principle-level, system-level, or policy-level memories.
-- Under Classifications, Memories, Entities, and Relationships, use bullet lists only.
-
-Formatting rules by section:
-- Summary: one short paragraph.
-- Classifications: one classification label per bullet. Do not combine multiple labels in one bullet.
-- Memories: one memory per bullet in this exact format:
-  - title: ... | body: ... | memory_type_hint: personal_fact|preference|project_fact|ongoing_state|reference|decision
-  Before emitting a memory, ask whether it stands alone or is just a supporting detail of another memory. Prefer the smallest set of memories that preserves the artifact's important durable information.
-- Entities: include only named, durable, independently retrievable things such as people, organizations, named software systems, named technologies, named projects, or named medical conditions. One entity per bullet in this exact format:
-  - name: ... | type: ... | note: ...
-- Relationships: include only explicit or strongly supported relationships between retained named entities. Do not invent relationship chains. One relationship per bullet in this exact format:
-  - subject: ... | relationship_type: ... | object: ... | note: ...
-  Do not create multiple relationship bullets that restate the same underlying connection.
-
-For product documentation, settings guides, and similar reference notes:
-- Do not emit menu labels, settings panes, folders, directory names, CSS snippets, translation options, or license options as entities unless they are clearly durable named systems or the primary subject of the artifact.
-- Prefer product-level and feature-level entities over UI labels and one-off configuration terms.
-
-Never treat the following as entities unless they are clearly proper names of real retained things:
-- file paths
-- directory names
-- commands
-- role labels and speaker placeholders like User, Assistant, Human, Claude User, ChatGPT User, or AI Assistant
-- abstract concepts like lineage, supersession, queue, architecture, system, project
-- section names, list headings, or pipeline stages"
+pub(crate) fn extraction_system_prompt() -> &'static str {
+    "You are OpenArchive's extraction engine. Return valid JSON matching the schema only; use empty arrays for empty sections. Be accurate and conservative, add no unsupported claims, and use no segment references or citations. Prefer fewer high-value extractions. Keep memories durable and non-overlapping; merge repetitions. For reference documents, retain principle or policy level memories and important named systems or technologies rather than section details. Prefer product and feature level entities over UI labels, file paths, directories, commands, speaker placeholders, or abstract concepts. Include relationships only when explicit between retained entities. Never invent entities from summaries. Use memory_type values personal_fact, preference, project_fact, ongoing_state, reference, or decision. Set every memory_scope to artifact and memory_scope_value to the artifact_id. Use canonical entity_type values from the schema."
 }
 
-fn stage2_system_prompt() -> &'static str {
-    "You are a schema formatter. Read the extraction notes and transcribe them into the required JSON schema exactly.
-
-This is a transcription task, not a reasoning task.
-
-Rules:
-- Return valid JSON only.
-- Do not add new facts, entities, relationships, or classifications.
-- Do not split one bullet into multiple output objects.
-- Do not infer entities from memory text.
-- Do not infer relationships unless there is an explicit relationship bullet.
-- One classification bullet becomes one classification object.
-- One memory bullet becomes one memory object.
-- One entity bullet becomes one entity object.
-- One relationship bullet becomes one relationship object.
-- If a section has no valid bullets, return an empty array for that section.
-- Preserve the meaning of each bullet as written."
+pub(crate) fn extraction_output_schema_wrapper() -> serde_json::Value {
+    json!({"type":"json_schema", "name":"openarchive_extraction", "strict":true, "schema":extraction_output_schema()})
 }
 
-fn build_stage2_user_prompt(input: &ArtifactProcessorInput, stage1_notes: &str) -> String {
-    format!(
-        "Artifact metadata:
-- artifact_id: {}
-- source_type: {}
-- title: {}
-
-Formatting rules:
-- Set every memory_scope to \"artifact\".
-- Set every memory_scope_value to the artifact_id.
-- Copy memory_type_hint directly into memory_type.
-- Use only explicit entity bullets to create entities.
-- Use only explicit relationship bullets to create relationships.
-- Do not create entities, relationships, or classifications from the summary paragraph.
-- Omit entity bullets that are obviously file paths, directories, menu labels, settings panes, abstract placeholder concepts, or speaker labels like User, Assistant, Human, or Claude User.
-- Keep classification_type short and consistent.
-
-Extraction notes:
-{}",
-        input.artifact_id,
-        input.source_type.as_str(),
-        input.title.as_deref().unwrap_or(""),
-        stage1_notes
-    )
+pub(crate) fn finalize_extraction_output(
+    input: &ArtifactProcessorInput,
+    output_text: &str,
+    usage: Option<InferenceUsage>,
+    pipeline_name: &str,
+    provider_name: &str,
+    model_name: &str,
+) -> Result<ArtifactProcessorOutput, ProcessorError> {
+    let output = parse_extraction_pipeline_output(input, output_text)
+        .map_err(|err| attach_output_preview(err, output_text))?;
+    let output = cleanup_artifact_processor_output(output);
+    Ok(ArtifactProcessorOutput {
+        pipeline_name: pipeline_name.to_string(),
+        pipeline_version: "v2".to_string(),
+        provider_name: Some(provider_name.to_string()),
+        model_name: Some(model_name.to_string()),
+        prompt_version: Some(EXTRACTION_PIPELINE_PROMPT_VERSION.to_string()),
+        usage,
+        importance_score: estimate_importance_score(&output),
+        ..output
+    })
 }
 
-fn stage2_schema() -> serde_json::Value {
+pub(crate) fn extraction_output_schema() -> serde_json::Value {
     json!({
         "type": "object",
         "additionalProperties": false,
@@ -519,7 +398,7 @@ fn stage2_schema() -> serde_json::Value {
                     "required": ["display_name", "entity_type"],
                     "properties": {
                         "display_name": { "type": "string" },
-                        "entity_type": { "type": "string" }
+                        "entity_type": { "type": "string", "enum": ["person", "organization", "project", "system", "technology", "concept", "location", "product", "health", "event"] }
                     }
                 }
             },

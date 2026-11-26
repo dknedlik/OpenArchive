@@ -10,8 +10,7 @@ use super::*;
 
 pub struct GrokProcessorFactory {
     client: Arc<GrokClient>,
-    stage1_max_output_tokens: u32,
-    stage2_max_output_tokens: u32,
+    max_output_tokens: u32,
     repair_max_output_tokens: u32,
     heavy_model: String,
     fast_model: String,
@@ -22,10 +21,7 @@ impl GrokProcessorFactory {
         let client = Arc::new(GrokClient::new(&config).map_err(|err| err.to_string())?);
         Ok(Self {
             client,
-            stage1_max_output_tokens: config
-                .repair_max_output_tokens
-                .max(config.max_output_tokens),
-            stage2_max_output_tokens: config.max_output_tokens,
+            max_output_tokens: config.max_output_tokens,
             repair_max_output_tokens: config
                 .repair_max_output_tokens
                 .max(config.max_output_tokens),
@@ -40,10 +36,8 @@ impl ArtifactProcessorFactory for GrokProcessorFactory {
         let client: Arc<dyn InferenceClient> = self.client.clone();
         Ok(Box::new(ExtractionPipelineProcessor {
             client,
-            extract_model: self.heavy_model.clone(),
-            format_model: self.fast_model.clone(),
-            stage1_max_output_tokens: Some(self.stage1_max_output_tokens),
-            stage2_max_output_tokens: Some(self.stage2_max_output_tokens),
+            model: self.heavy_model.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
             repair_max_output_tokens: Some(self.repair_max_output_tokens),
             pipeline_name: "grok_extraction_pipeline",
             provider_name: "grok",
@@ -69,10 +63,8 @@ impl ArtifactProcessorFactory for GrokProcessorFactory {
         let client: Arc<dyn InferenceClient> = self.client.clone();
         let processor: Box<dyn ArtifactProcessor> = Box::new(ExtractionPipelineProcessor {
             client,
-            extract_model: self.heavy_model.clone(),
-            format_model: self.fast_model.clone(),
-            stage1_max_output_tokens: Some(self.stage1_max_output_tokens),
-            stage2_max_output_tokens: Some(self.stage2_max_output_tokens),
+            model: self.heavy_model.clone(),
+            max_output_tokens: Some(self.max_output_tokens),
             repair_max_output_tokens: Some(self.repair_max_output_tokens),
             pipeline_name: "grok_extraction_pipeline",
             provider_name: "grok",
@@ -113,20 +105,6 @@ impl GrokClient {
 }
 
 impl InferenceClient for GrokClient {
-    fn complete_text(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-    ) -> Result<InferenceResult, ProcessorError> {
-        self.complete_text_with_max_output_tokens_override(
-            model,
-            system_prompt,
-            user_prompt,
-            self.max_output_tokens,
-        )
-    }
-
     fn complete_json(
         &self,
         model: &str,
@@ -140,22 +118,6 @@ impl InferenceClient for GrokClient {
             user_prompt,
             schema,
             self.max_output_tokens,
-        )
-    }
-
-    fn complete_text_with_max_output_tokens_override(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        user_prompt: &str,
-        max_output_tokens: u32,
-    ) -> Result<InferenceResult, ProcessorError> {
-        self.complete_json_with_max_output_tokens(
-            model,
-            system_prompt,
-            user_prompt,
-            &serde_json::json!({ "type": "text" }),
-            max_output_tokens,
         )
     }
 
@@ -239,6 +201,14 @@ impl GrokClient {
                     body_preview: preview(&response_text),
                 }
             })?;
+
+        if let Some(reason) = parsed.truncation_reason() {
+            return Err(ProcessorError::TruncatedInferenceOutput {
+                provider: "Grok",
+                reason: reason.to_string(),
+                detail: format!(" (max_output_tokens={max_output_tokens})"),
+            });
+        }
 
         let usage = parsed
             .usage

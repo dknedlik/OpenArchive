@@ -137,6 +137,8 @@ pub struct DerivedObjectSearchResult {
     pub valid_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_timestamp: Option<String>,
+    #[serde(default)]
+    pub support_count: usize,
     /// Lexical or blended application search score.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f32>,
@@ -169,6 +171,36 @@ pub trait DerivedObjectSearchStore: Send + Sync {
         include_inactive: bool,
         limit: usize,
     ) -> StorageResult<Vec<GraphRelatedEntry>>;
+
+    fn load_object_by_id(
+        &self,
+        _derived_object_id: &str,
+    ) -> StorageResult<Option<DerivedObjectSearchResult>> {
+        Ok(None)
+    }
+    fn load_supporting_artifacts(
+        &self,
+        _derived_object_ids: &[String],
+        _limit: usize,
+    ) -> StorageResult<Vec<SupportingArtifactSummary>> {
+        Ok(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SupportingArtifactSummary {
+    pub artifact_id: String,
+    pub title: Option<String>,
+    pub source_type: SourceType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+    pub supporting_object_ids: Vec<String>,
 }
 
 pub trait DerivedObjectLookupStore: Send + Sync {

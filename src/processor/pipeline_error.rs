@@ -66,6 +66,19 @@ pub enum ProcessorError {
         detail: String,
     },
 
+    #[error("{provider} truncated model output ({reason}){detail}")]
+    TruncatedInferenceOutput {
+        provider: &'static str,
+        reason: String,
+        detail: String,
+    },
+
+    #[error("{source}")]
+    SharedBatchFailure {
+        #[source]
+        source: std::sync::Arc<ProcessorError>,
+    },
+
     #[error("{message}")]
     Message { message: String },
 }
@@ -80,6 +93,15 @@ impl ProcessorError {
             ProcessorError::EmptyInferenceContent { provider, detail } => {
                 format!("{provider} returned empty content{detail}")
             }
+            ProcessorError::TruncatedInferenceOutput {
+                provider,
+                reason,
+                detail,
+            } => {
+                format!(
+                    "{provider} truncated model output ({reason}){detail}; output hit token limit"
+                )
+            }
             other => other.to_string(),
         }
     }
@@ -93,19 +115,24 @@ impl ProcessorError {
             ProcessorError::InferenceHttpStatus { status, .. } => {
                 matches!(*status, 408 | 409 | 425 | 429 | 500..=599)
             }
+            ProcessorError::SharedBatchFailure { source } => source.is_retryable(),
             _ => false,
         }
     }
 
     pub fn should_reschedule_without_attempt(&self) -> bool {
-        matches!(
-            self,
-            ProcessorError::InferenceHttpStatus { status: 429, .. }
-        )
+        match self {
+            ProcessorError::SharedBatchFailure { source } => {
+                source.should_reschedule_without_attempt()
+            }
+            ProcessorError::InferenceHttpStatus { status: 429, .. } => true,
+            _ => false,
+        }
     }
 
     pub fn retry_after_seconds(&self) -> Option<i64> {
         match self {
+            ProcessorError::SharedBatchFailure { source } => source.retry_after_seconds(),
             ProcessorError::InferenceHttpStatus {
                 retry_after_seconds,
                 ..
@@ -116,6 +143,9 @@ impl ProcessorError {
 
     pub fn recommended_retry_after_seconds(&self) -> i64 {
         match self {
+            ProcessorError::SharedBatchFailure { source } => {
+                source.recommended_retry_after_seconds()
+            }
             ProcessorError::InferenceHttpStatus { status: 429, .. } => self
                 .retry_after_seconds()
                 .unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF_SECONDS),
