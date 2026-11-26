@@ -509,6 +509,7 @@ fn build_init_config(
     }));
 
     Ok(AppConfig {
+        remote_mcp: None,
         http: open_archive::config::HttpConfig {
             bind_addr: "127.0.0.1:8080".to_string(),
             request_worker_count: 4,

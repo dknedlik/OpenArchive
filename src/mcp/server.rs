@@ -12,6 +12,7 @@ use super::protocol::{
 use super::tools::{call_tool, tool_definitions};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+pub(crate) const SUPPORTED_VERSIONS: &[&str] = &[MCP_PROTOCOL_VERSION, "2025-06-18", "2025-03-26"];
 
 pub fn run_stdio_server(app: Arc<ArchiveApplication>) -> io::Result<()> {
     let stdin = io::stdin();
@@ -74,12 +75,31 @@ fn handle_request(app: &ArchiveApplication, request: JsonRpcRequest) -> Option<V
     }
 
     let id = request.id?;
+    if request.method == "notifications/initialized" {
+        return None;
+    }
 
-    let response = match request.method.as_str() {
+    Some(dispatch(
+        app,
+        id,
+        &request.method,
+        request.params,
+        MCP_PROTOCOL_VERSION,
+    ))
+}
+
+pub(crate) fn dispatch(
+    app: &ArchiveApplication,
+    id: Value,
+    method: &str,
+    params: Option<Value>,
+    version: &str,
+) -> Value {
+    match method {
         "initialize" => jsonrpc_result(
             id,
             json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "protocolVersion": version,
                 "capabilities": {
                     "tools": {
                         "listChanged": false
@@ -91,12 +111,55 @@ fn handle_request(app: &ArchiveApplication, request: JsonRpcRequest) -> Option<V
                 }
             }),
         ),
-        "notifications/initialized" => return None,
         "ping" => jsonrpc_result(id, json!({})),
         "tools/list" => jsonrpc_result(id, json!({ "tools": tool_definitions() })),
-        "tools/call" => jsonrpc_result(id, call_tool(app, request.params.unwrap_or(Value::Null))),
-        _ => jsonrpc_error(id, -32601, format!("method not found: {}", request.method)),
-    };
+        "tools/call" => jsonrpc_result(id, call_tool(app, params.unwrap_or(Value::Null))),
+        _ => jsonrpc_error(id, -32601, format!("method not found: {method}")),
+    }
+}
 
-    Some(response)
+pub(crate) fn tool_scope(params: Option<&Value>) -> &'static str {
+    match params
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str)
+    {
+        Some(
+            "store_memory"
+            | "store_entity"
+            | "link_objects"
+            | "update_object"
+            | "record_review_decision"
+            | "retry_artifact_enrichment",
+        ) => "mcp:write",
+        Some(
+            "search_archive" | "get_artifact" | "get_context_pack" | "get_note_metadata"
+            | "search_objects" | "get_entity_context" | "get_topic_context" | "list_artifacts"
+            | "get_related" | "get_timeline" | "list_review_items",
+        ) => "mcp:read",
+        _ => "mcp",
+    }
+}
+
+pub(crate) fn negotiate_version(params: Option<&Value>) -> &'static str {
+    let requested = params
+        .and_then(|params| params.get("protocolVersion"))
+        .and_then(Value::as_str);
+    SUPPORTED_VERSIONS
+        .iter()
+        .copied()
+        .find(|version| Some(*version) == requested)
+        .unwrap_or(MCP_PROTOCOL_VERSION)
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn every_defined_tool_has_an_explicit_scope() {
+        for tool in tool_definitions() {
+            let scope = tool_scope(Some(&tool));
+            assert!(matches!(scope, "mcp:read" | "mcp:write"), "{tool}");
+        }
+    }
 }

@@ -11,3 +11,6 @@ pub use server::run_stdio_server;
 use protocol::read_jsonrpc_message;
 #[cfg(test)]
 use tools::{call_tool, tool_success};
+
+pub(crate) use protocol::{http_request, jsonrpc_error};
+pub(crate) use server::{dispatch, negotiate_version, tool_scope, SUPPORTED_VERSIONS};

@@ -521,3 +521,5 @@ fn valid_export() -> &'static str {
       "default_model_slug": "gpt-4"
     }]"#
 }
+
+mod remote_mcp;

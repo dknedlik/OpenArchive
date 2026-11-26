@@ -1,4 +1,5 @@
-use tiny_http::{Method, Request, StatusCode};
+use crate::http::request::Request;
+use tiny_http::{Method, StatusCode};
 
 use crate::app::ArchiveApplication;
 
@@ -11,7 +12,18 @@ use super::handlers::{
 use super::request::split_request_url;
 use super::response::{text_response, HttpResponse};
 
-pub fn build_response(request: &mut Request, app: &ArchiveApplication) -> HttpResponse {
+pub fn build_response(request: &mut tiny_http::Request, app: &ArchiveApplication) -> HttpResponse {
+    route(request, app, None)
+}
+
+pub(super) fn route(
+    request: &mut dyn Request,
+    app: &ArchiveApplication,
+    remote: Option<&super::RemoteMcpRuntime>,
+) -> HttpResponse {
+    if let Some(response) = remote.and_then(|runtime| runtime.route(request, app)) {
+        return response;
+    }
     let (path, query) = split_request_url(request.url());
     match (request.method(), path) {
         (&Method::Post, "/imports/chatgpt") => handle_post_imports_chatgpt(request, app),

@@ -337,6 +337,45 @@ Add an MCP server entry that points Claude Desktop at the compiled binary:
 After saving the config, restart Claude Desktop. The server will expose the
 OpenArchive tool set over stdio.
 
+### Connect a remote MCP client
+
+Remote MCP is disabled by default. To enable it for `open_archive serve`, add
+these settings to `~/.open_archive/config.toml`.
+
+```toml
+[remote_mcp]
+enabled = true
+public_base_url = "https://archive.example.com"
+```
+
+Set `OA_REMOTE_MCP_OWNER_PASSPHRASE` in the `open_archive serve` environment or
+SecretStore. Local CLI and stdio MCP commands can load the same configuration
+without this passphrase. When serving HTTPS, terminate TLS at a reverse proxy
+and forward `/mcp`, `/oauth/*`, and the OAuth `/.well-known` discovery routes to
+the local HTTP listener. Configure the client with
+`https://archive.example.com/mcp` as its Streamable HTTP endpoint. Approve or
+deny the client in your browser by entering the owner passphrase on the
+OpenArchive consent page.
+
+Client ID Metadata Documents and Dynamic Client Registration are enabled by
+default. Set `allow_cimd` or `allow_dcr` to `false` to disable either.
+`allowed_origins` accepts a list of exact browser origins in addition to the
+public base URL's origin. Clients can request `mcp:read` for read tools,
+`mcp:write` for mutation tools, or `mcp` for the full tool set.
+
+The default OAuth state file is `~/.open_archive/remote_mcp_state.json`. It
+stores registered clients, refresh-token hashes, and the generated signing key
+when no `OA_REMOTE_MCP_SIGNING_KEY` is supplied through the environment or
+SecretStore. If you supply a signing key, use at least 32 random bytes encoded
+as hexadecimal (at least 64 hex digits), for example with `openssl rand -hex 32`.
+On Unix the state file must restrict access to its owner, such as mode `0600`.
+Use one server process per state file.
+
+OAuth redirects require HTTPS or loopback HTTP to `localhost`, `127.0.0.1`, or
+`[::1]`. Unapproved dynamic registrations expire after one hour. Changing
+`public_base_url` requires fresh consent. Revoking a token or replaying a rotated
+refresh token revokes the entire token family.
+
 ### MCP Tools
 
 The current MCP surface includes:

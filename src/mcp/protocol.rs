@@ -80,7 +80,7 @@ pub(in crate::mcp) fn jsonrpc_result(id: Value, result: Value) -> Value {
     })
 }
 
-pub(in crate::mcp) fn jsonrpc_error(id: Value, code: i32, message: String) -> Value {
+pub(crate) fn jsonrpc_error(id: Value, code: i32, message: String) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -97,4 +97,32 @@ pub(super) struct JsonRpcRequest {
     pub(super) id: Option<Value>,
     pub(super) method: String,
     pub(super) params: Option<Value>,
+}
+
+/// Classifies a JSON-RPC envelope for the HTTP transport.
+pub(crate) fn http_request(payload: Value) -> Result<Option<(Value, String, Option<Value>)>, ()> {
+    let Value::Object(mut object) = payload else {
+        return Err(());
+    };
+    let id = object.remove("id");
+    let params = object.remove("params");
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || id
+            .as_ref()
+            .is_some_and(|id| !(id.is_string() || id.is_number()))
+        || params
+            .as_ref()
+            .is_some_and(|params| !(params.is_object() || params.is_array()))
+    {
+        return Err(());
+    }
+    let result = object.contains_key("result");
+    let error = object.contains_key("error");
+    match object.remove("method") {
+        Some(Value::String(method)) if !method.is_empty() && !result && !error => {
+            Ok(id.map(|id| (id, method, params)))
+        }
+        None if id.is_some() && (result ^ error) && params.is_none() => Ok(None),
+        _ => Err(()),
+    }
 }

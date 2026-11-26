@@ -148,6 +148,15 @@ pub enum SecretStoreError {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid remote MCP setting {key}")]
+    InvalidRemoteMcp { key: &'static str },
+    #[error("remote MCP state I/O failed")]
+    RemoteMcpStateIo(#[from] std::io::Error),
+    #[error("invalid remote MCP state JSON")]
+    RemoteMcpStateJson(#[from] serde_json::Error),
+    #[error("unsupported or invalid remote MCP state")]
+    InvalidRemoteMcpState,
+
     #[error("{key} is required")]
     MissingEnv { key: &'static str },
 
@@ -186,11 +195,16 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    #[error("invalid TOML in config file {path}")]
+    #[error("remote MCP state file grants group or other access; set permissions to 0600")]
+    InvalidRemoteMcpStatePermissions,
+
+    #[error("OA_REMOTE_MCP_SIGNING_KEY must encode at least 32 bytes as hexadecimal")]
+    InvalidRemoteMcpSigningKey,
+
+    #[error("invalid TOML in config file {path} (byte span {span:?})")]
     InvalidToml {
         path: PathBuf,
-        #[source]
-        source: toml::de::Error,
+        span: Option<std::ops::Range<usize>>,
     },
 
     #[error("failed to serialize config to TOML")]

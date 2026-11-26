@@ -155,7 +155,7 @@ independent read-only architecture review) and govern all phases below.
 - [x] **3C. Subject-centric context retrieval**: added `SubjectContextService`, cross-backend `load_supporting_artifacts`, and `get_entity_context` / `get_topic_context` MCP tools powered by canonical entities, `oa_object_support`, and typed `ArchiveLink` neighborhoods with multibyte-safe excerpt caps and readable text summaries.
 
 ### Phase 4 — Remote Multi-Provider MCP Edge & Consolidation
-- [ ] **4A. Remote Streamable HTTP MCP + OAuth 2.1**: add a thin remote MCP transport adapter (stateless Streamable HTTP spec, OAuth 2.1 with CIMD + DCR fallback) at the transport edge calling into sync `src/app/` so web/mobile Claude & Gemini clients share the live archive.
+- [x] **4A. Remote Streamable HTTP MCP + OAuth 2.1**: shipped opt-in synchronous HTTP with bounded ingress, strict JSON-RPC envelopes, owner consent and S256 PKCE, CIMD and bounded DCR, issuer/resource-bound refresh rotation, and durable token-family revocation.
 - [ ] **4B. Background consolidation ("Living Dossiers")**: add periodic consolidation jobs rolling repeated episodic memories for a canonical entity/topic into a compact current-state `Summary` (`ScopeType::Global`, `About -> entity_id`) backed by `oa_object_support` / `Supports` links.
 
 ---

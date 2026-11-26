@@ -1,4 +1,5 @@
-use tiny_http::{Request, StatusCode};
+use crate::http::request::Request;
+use tiny_http::StatusCode;
 
 use crate::app::{review, ArchiveApplication};
 
@@ -24,7 +25,7 @@ pub(in crate::http) fn handle_get_review_items(
 }
 
 pub(in crate::http) fn handle_post_review_decisions(
-    request: &mut Request,
+    request: &mut dyn Request,
     app: &ArchiveApplication,
 ) -> HttpResponse {
     #[derive(serde::Serialize)]
@@ -53,7 +54,7 @@ pub(in crate::http) fn handle_post_review_decisions(
 }
 
 pub(in crate::http) fn handle_post_review_artifact_retry(
-    request: &mut Request,
+    request: &mut dyn Request,
     app: &ArchiveApplication,
 ) -> HttpResponse {
     #[derive(serde::Serialize)]

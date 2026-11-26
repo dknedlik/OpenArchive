@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ConfigFile {
+    pub(super) remote_mcp: Option<super::remote_mcp::RemoteMcpSection>,
     pub(super) database: Option<DatabaseSection>,
     pub(super) object_store: Option<ObjectStoreSection>,
     pub(super) vector_store: Option<VectorStoreSection>,

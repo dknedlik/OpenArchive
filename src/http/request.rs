@@ -1,16 +1,42 @@
-use tiny_http::Request;
+use std::io::{self, Read};
+
+use tiny_http::{Header, Method};
 use url::form_urlencoded;
 
 use crate::app::review;
 
 use super::error::HttpError;
 
-pub(in crate::http) fn read_request_body(request: &mut Request) -> Result<Vec<u8>, HttpError> {
-    let mut bytes = Vec::with_capacity(request.body_length().unwrap_or(0));
-    request
-        .as_reader()
-        .read_to_end(&mut bytes)
-        .map_err(HttpError::ReadBody)?;
+pub(super) trait Request {
+    fn method(&self) -> &Method;
+    fn url(&self) -> &str;
+    fn headers(&self) -> &[Header];
+    fn body_length(&self) -> Option<usize>;
+    fn read_body(&mut self, limit: usize) -> io::Result<Vec<u8>>;
+}
+
+impl Request for tiny_http::Request {
+    fn method(&self) -> &Method {
+        self.method()
+    }
+    fn url(&self) -> &str {
+        self.url()
+    }
+    fn headers(&self) -> &[Header] {
+        self.headers()
+    }
+    fn body_length(&self) -> Option<usize> {
+        self.body_length()
+    }
+    fn read_body(&mut self, limit: usize) -> io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        self.as_reader().take(limit as u64).read_to_end(&mut body)?;
+        Ok(body)
+    }
+}
+
+pub(in crate::http) fn read_request_body(request: &mut dyn Request) -> Result<Vec<u8>, HttpError> {
+    let bytes = request.read_body(usize::MAX).map_err(HttpError::ReadBody)?;
 
     if bytes.is_empty() {
         return Err(HttpError::EmptyBody);
@@ -19,7 +45,7 @@ pub(in crate::http) fn read_request_body(request: &mut Request) -> Result<Vec<u8
     Ok(bytes)
 }
 
-pub(in crate::http) fn read_json_body<T>(request: &mut Request) -> Result<T, HttpError>
+pub(in crate::http) fn read_json_body<T>(request: &mut dyn Request) -> Result<T, HttpError>
 where
     T: serde::de::DeserializeOwned,
 {

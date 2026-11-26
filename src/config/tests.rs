@@ -790,3 +790,210 @@ fn config_file_oracle_store_honors_oracle_env_without_oa_relational_store() {
     ));
     assert_eq!(config.vector_store, VectorStoreConfig::OracleNative);
 }
+
+#[test]
+fn remote_mcp_settings_are_opt_in_and_secrets_are_redacted() {
+    let _lock = env_lock();
+    clear_test_env();
+    let keys = [
+        "OA_REMOTE_MCP_ENABLED",
+        "OA_REMOTE_MCP_PUBLIC_BASE_URL",
+        "OA_REMOTE_MCP_OWNER_PASSPHRASE",
+        "OA_REMOTE_MCP_SIGNING_KEY",
+        "OA_REMOTE_MCP_STATE_PATH",
+        "OA_REMOTE_MCP_ALLOWED_ORIGINS",
+        "OA_REMOTE_MCP_ACCESS_TOKEN_TTL_SECS",
+        "OA_REMOTE_MCP_REFRESH_TOKEN_TTL_SECS",
+        "OA_REMOTE_MCP_AUTH_CODE_TTL_SECS",
+        "OA_REMOTE_MCP_ALLOW_CIMD",
+        "OA_REMOTE_MCP_ALLOW_DCR",
+    ];
+    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (key, previous) in self.0.drain(..) {
+                if let Some(previous) = previous {
+                    std::env::set_var(key, previous);
+                } else {
+                    std::env::remove_var(key);
+                }
+            }
+        }
+    }
+    let _restore = RestoreEnv(
+        keys.into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect(),
+    );
+    for key in keys {
+        std::env::remove_var(key);
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let _home = RestoreEnv(vec![("HOME", std::env::var_os("HOME"))]);
+    std::env::set_var("HOME", home.path());
+    let config_dir = home.path().join(".open_archive");
+    std::fs::create_dir(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        r#"
+        [remote_mcp]
+        enabled = true
+        public_base_url = "https://archive.example"
+    "#,
+    )
+    .unwrap();
+    let local = AppConfig::load().unwrap().remote_mcp.unwrap();
+    assert!(local.owner_passphrase.is_empty());
+    // Whitespace masks any pre-existing keyring entry on the test host.
+    std::env::set_var(keys[2], " ");
+    assert!(matches!(
+        local.resolve_for_serve(),
+        Err(ConfigError::MissingSecret {
+            key: "OA_REMOTE_MCP_OWNER_PASSPHRASE"
+        })
+    ));
+    std::env::remove_var(keys[2]);
+
+    let secrets = SecretStore::new();
+    let file = || {
+        toml::from_str::<ConfigFile>(
+            r#"
+        [remote_mcp]
+        enabled = true
+        public_base_url = "https://archive.example///"
+        allowed_origins = ["https://browser.example"]
+    "#,
+        )
+        .unwrap()
+        .remote_mcp
+    };
+    assert!(RemoteMcpConfig::load(None).unwrap().is_none());
+    std::env::set_var(keys[2], "  passphrase-test-value  ");
+    std::env::set_var(keys[3], "signing-key-test-value");
+    let mut config = RemoteMcpConfig::load(file()).unwrap().unwrap();
+    assert!(matches!(
+        config.resolve_secrets(&secrets),
+        Err(ConfigError::InvalidRemoteMcpSigningKey)
+    ));
+    let strong = "a1".repeat(32);
+    std::env::set_var(keys[3], &strong);
+    config.resolve_secrets(&secrets).unwrap();
+    assert_eq!(config.decoded_signing_key().unwrap(), Some(vec![0xa1; 32]));
+    assert_eq!(config.public_base_url, "https://archive.example");
+    assert_eq!(config.allowed_origins, ["https://browser.example"]);
+    assert_eq!(config.owner_passphrase, "  passphrase-test-value  ");
+    assert_eq!(config.signing_key.as_deref(), Some(strong.as_str()));
+    assert!(config
+        .state_path
+        .ends_with(".open_archive/remote_mcp_state.json"));
+    assert_eq!(config.access_token_ttl_secs, 3600);
+    assert_eq!(config.refresh_token_ttl_secs, 2592000);
+    assert_eq!(config.auth_code_ttl_secs, 300);
+    assert!(config.allow_cimd && config.allow_dcr);
+    let mut app = AppConfig::from_env().unwrap();
+    app.remote_mcp = Some(config);
+    let output = toml::to_string(&app.to_config_file()).unwrap();
+    let debug = format!("{app:?}");
+    for value in [output.as_str(), debug.as_str()] {
+        assert!(!value.contains("passphrase-test-value"));
+        assert!(!value.contains(&strong));
+    }
+    assert!(output.contains("[remote_mcp]"));
+    assert!(!output.contains("owner_passphrase") && !output.contains("signing_key"));
+
+    for (key, value) in keys.into_iter().zip([
+        "true",
+        "http://[::1]:3000/base/",
+        "pass",
+        "key",
+        "custom-state.json",
+        "https://one.example, https://two.example",
+        "10",
+        "20",
+        "30",
+        "false",
+        "false",
+    ]) {
+        std::env::set_var(key, value);
+    }
+    let overridden = RemoteMcpConfig::load(file()).unwrap().unwrap();
+    assert_eq!(overridden.public_base_url, "http://[::1]:3000/base");
+    assert_eq!(overridden.state_path, PathBuf::from("custom-state.json"));
+    assert_eq!(
+        overridden.allowed_origins,
+        ["https://one.example", "https://two.example"]
+    );
+    assert_eq!(
+        [
+            overridden.access_token_ttl_secs,
+            overridden.refresh_token_ttl_secs,
+            overridden.auth_code_ttl_secs
+        ],
+        [10, 20, 30]
+    );
+    assert!(!overridden.allow_cimd && !overridden.allow_dcr);
+    std::env::set_var(keys[6], "0");
+    assert!(matches!(
+        RemoteMcpConfig::load(file()),
+        Err(ConfigError::InvalidRemoteMcp {
+            key: "OA_REMOTE_MCP_ACCESS_TOKEN_TTL_SECS"
+        })
+    ));
+    std::env::set_var(keys[6], "10");
+    std::env::set_var(keys[2], "   ");
+    assert!(matches!(
+        RemoteMcpConfig::load(file())
+            .unwrap()
+            .unwrap()
+            .resolve_for_serve(),
+        Err(ConfigError::MissingSecret {
+            key: "OA_REMOTE_MCP_OWNER_PASSPHRASE"
+        })
+    ));
+    std::env::set_var(keys[0], "false");
+    assert!(RemoteMcpConfig::load(file()).unwrap().is_none());
+}
+
+#[test]
+fn remote_mcp_base_url_rejects_unsafe_components() {
+    use super::remote_mcp::normalize_base;
+    for value in [
+        "https://user:secret@example.com",
+        "https://@example.com",
+        "http://example.com",
+        "https://example.com/?x=1",
+        "https://example.com/#hash",
+        "http://127.1",
+        "http://0x7f000001",
+        "https:example.com",
+    ] {
+        assert!(normalize_base(value).is_err(), "{value}");
+    }
+    for value in [
+        "http://localhost:80",
+        "http://127.0.0.1:8080",
+        "http://[::1]",
+        "https://example.com",
+    ] {
+        assert!(normalize_base(value).is_ok(), "{value}");
+    }
+}
+
+#[test]
+fn invalid_remote_mcp_toml_diagnostics_never_include_pasted_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    let sentinel = "pasted-credential-sentinel";
+    for body in [
+        format!("[remote_mcp]\nowner_passphrase = \"{sentinel}\""),
+        format!("[remote_mcp]\nenabled = \"{sentinel}\""),
+        format!("[remote_mcp]\npublic_base_url = \"{sentinel}"),
+    ] {
+        std::fs::write(&path, body).unwrap();
+        let error = AppConfig::load_from_file(&path).err().unwrap();
+        assert!(matches!(error, ConfigError::InvalidToml { .. }));
+        assert!(!format!("{error}").contains(sentinel));
+        assert!(!format!("{error:?}").contains(sentinel));
+    }
+}

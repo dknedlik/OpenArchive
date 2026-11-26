@@ -135,6 +135,13 @@ fn serve() -> Result<(), anyhow::Error> {
     env_logger::init();
 
     let mut app_config = AppConfig::load().context("failed to load application configuration")?;
+    let remote = app_config
+        .remote_mcp
+        .take()
+        .map(|config| open_archive::http::RemoteMcpRuntime::new(config.resolve_for_serve()?))
+        .transpose()
+        .context("failed to initialize remote MCP")?
+        .map(Arc::new);
     app_config
         .validate_enrichment_ready()
         .context("enrichment not configured")?;
@@ -160,12 +167,17 @@ fn serve() -> Result<(), anyhow::Error> {
     }
 
     let app = Arc::clone(&services.app);
-    let server: Arc<tiny_http::Server> = Arc::new(
-        tiny_http::Server::http(&bind_addr)
-            .map_err(|err| anyhow::anyhow!("failed to start HTTP server: {err}"))?,
-    );
+    let server =
+        Arc::new(std::net::TcpListener::bind(&bind_addr).context("failed to start HTTP server")?);
+    server.set_nonblocking(true)?;
 
     println!("listening={bind_addr}");
+    if let Some(runtime) = &remote {
+        println!(
+            "remote_mcp=enabled remote_mcp_url={}",
+            runtime.resource_url()
+        );
+    }
     println!("request_workers={request_worker_count}");
     println!("enrichment_workers={enrichment_worker_count}");
     println!(
@@ -243,11 +255,17 @@ fn serve() -> Result<(), anyhow::Error> {
         let server = Arc::clone(&server);
         let app = Arc::clone(&app);
         let shutdown = shutdown.clone();
+        let remote = remote.clone();
         workers.push(
             thread::Builder::new()
                 .name(format!("http-worker-{worker_index}"))
                 .spawn(move || {
-                    run_http_worker_loop(server.as_ref(), app.as_ref(), shutdown);
+                    run_socket_worker_loop(
+                        server.as_ref(),
+                        app.as_ref(),
+                        shutdown,
+                        remote.as_deref(),
+                    );
                 })?,
         );
     }
@@ -514,42 +532,38 @@ fn enrich_command(args: EnrichArgs) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-pub trait RequestReceiver {
-    fn recv_timeout(&self, timeout: Duration)
-        -> Result<Option<tiny_http::Request>, std::io::Error>;
-}
-
-impl RequestReceiver for tiny_http::Server {
-    fn recv_timeout(
-        &self,
-        timeout: Duration,
-    ) -> Result<Option<tiny_http::Request>, std::io::Error> {
-        self.recv_timeout(timeout)
-    }
-}
-
-fn run_http_worker_loop(
-    receiver: &impl RequestReceiver,
+fn run_socket_worker_loop(
+    listener: &std::net::TcpListener,
     app: &ArchiveApplication,
     shutdown: ShutdownToken,
+    remote: Option<&open_archive::http::RemoteMcpRuntime>,
 ) {
-    loop {
-        if shutdown.is_shutdown() {
-            break;
-        }
-
-        match receiver.recv_timeout(Duration::from_millis(500)) {
-            Ok(Some(mut request)) => {
-                let response = open_archive::http::build_response(&mut request, app);
-                if let Err(err) = request.respond(response) {
-                    log::error!("http_respond_error={err}");
-                }
+    run_http_worker_loop(
+        || listener.accept().map(|(socket, _)| socket),
+        |socket| {
+            if let Err(error) = open_archive::http::serve_connection(socket, app, remote) {
+                log::debug!("http_connection_error={error}");
             }
-            Ok(None) => continue,
-            Err(err) => {
-                log::error!("http_worker_error={err}");
+        },
+        shutdown,
+    );
+}
+
+fn run_http_worker_loop<T>(
+    mut accept: impl FnMut() -> std::io::Result<T>,
+    mut handle: impl FnMut(T),
+    shutdown: ShutdownToken,
+) {
+    while !shutdown.is_shutdown() {
+        match accept() {
+            Ok(connection) => handle(connection),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                log::error!("http_worker_error={error}");
                 shutdown.signal();
-                break;
             }
         }
     }
@@ -565,22 +579,8 @@ mod tests {
         ArchiveRetrievalStore, ArtifactListItem, ArtifactReadStore, ImportStatus,
         ImportWriteResult, ImportWriteStore, RetrievalIntent, RetrievedContextItem, WriteImportSet,
     };
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
-
-    struct MockReceiver {
-        items: Mutex<VecDeque<Result<Option<tiny_http::Request>, std::io::Error>>>,
-    }
-
-    impl RequestReceiver for MockReceiver {
-        fn recv_timeout(
-            &self,
-            _timeout: Duration,
-        ) -> Result<Option<tiny_http::Request>, std::io::Error> {
-            self.items.lock().unwrap().pop_front().unwrap_or(Ok(None))
-        }
-    }
 
     #[derive(Clone)]
     struct MockStore {
@@ -691,72 +691,91 @@ mod tests {
     fn test_worker_exits_on_shutdown() {
         let shutdown = ShutdownToken::new();
         shutdown.signal();
-        let receiver = MockReceiver {
-            items: Mutex::new(VecDeque::new()),
-        };
-        let app = mock_app(MockStore::new());
-        run_http_worker_loop(&receiver, app.as_ref(), shutdown);
+        run_http_worker_loop::<()>(
+            || panic!("accepted after shutdown"),
+            |_| unreachable!(),
+            shutdown,
+        );
     }
 
     #[test]
     fn test_worker_exits_on_error() {
         let shutdown = ShutdownToken::new();
-        let receiver = MockReceiver {
-            items: Mutex::new(vec![Err(std::io::Error::other("test error"))].into()),
-        };
-        let app = mock_app(MockStore::new());
-        run_http_worker_loop(&receiver, app.as_ref(), shutdown.clone());
+        run_http_worker_loop::<()>(
+            || Err(std::io::Error::other("test error")),
+            |_| unreachable!(),
+            shutdown.clone(),
+        );
         assert!(shutdown.is_shutdown());
     }
 
     #[test]
-    fn test_worker_continues_on_timeout() {
+    fn test_worker_continues_on_timeout_and_handles_next_connection() {
         let shutdown = ShutdownToken::new();
-        let receiver = MockReceiver {
-            items: Mutex::new(vec![Ok(None), Ok(None)].into()),
-        };
-        let app = mock_app(MockStore::new());
-        let shutdown_clone = shutdown.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            shutdown_clone.signal();
-        });
-        run_http_worker_loop(&receiver, app.as_ref(), shutdown);
-    }
-
-    #[test]
-    fn test_worker_processes_request_and_continues() {
-        let shutdown = ShutdownToken::new();
-        let receiver = MockReceiver {
-            items: Mutex::new(
-                vec![Ok(Some(
-                    tiny_http::TestRequest::new().with_path("/artifacts").into(),
-                ))]
-                .into(),
-            ),
-        };
-        let app = mock_app(MockStore::new());
-        let shutdown_clone = shutdown.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            shutdown_clone.signal();
-        });
-        run_http_worker_loop(&receiver, app.as_ref(), shutdown);
+        let mut accepts = [Err(std::io::ErrorKind::WouldBlock.into()), Ok(1)].into_iter();
+        run_http_worker_loop(
+            || accepts.next().unwrap(),
+            |connection| {
+                assert_eq!(connection, 1);
+                shutdown.signal();
+            },
+            shutdown.clone(),
+        );
+        assert!(accepts.next().is_none());
     }
 
     #[test]
     fn test_real_server_shutdown() {
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote =
+            open_archive::http::RemoteMcpRuntime::new(open_archive::config::RemoteMcpConfig {
+                public_base_url: "https://archive.example".into(),
+                owner_passphrase: "test passphrase".into(),
+                signing_key: None,
+                state_path: dir.path().join("oauth.json"),
+                allowed_origins: Vec::new(),
+                access_token_ttl_secs: 60,
+                refresh_token_ttl_secs: 60,
+                auth_code_ttl_secs: 60,
+                allow_cimd: false,
+                allow_dcr: false,
+            })
+            .unwrap();
         let addr = "127.0.0.1:0";
-        let server = Arc::new(tiny_http::Server::http(addr).unwrap());
+        let server = Arc::new(std::net::TcpListener::bind(addr).unwrap());
+        server.set_nonblocking(true).unwrap();
         let shutdown = ShutdownToken::new();
         let app = mock_app(MockStore::new());
         let server_clone = server.clone();
         let shutdown_clone = shutdown.clone();
         let app_clone = app.clone();
         let worker = thread::spawn(move || {
-            run_http_worker_loop(server_clone.as_ref(), app_clone.as_ref(), shutdown_clone);
+            run_socket_worker_loop(
+                server_clone.as_ref(),
+                app_clone.as_ref(),
+                shutdown_clone,
+                Some(&remote),
+            );
         });
-        thread::sleep(Duration::from_millis(100));
+        let address = server.local_addr().unwrap();
+        let request = |request: &[u8]| {
+            let mut socket =
+                std::net::TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket.write_all(request).unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            response
+        };
+        let oversized = request(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9223372036854775807\r\nExpect: 100-continue\r\n\r\n");
+        assert!(oversized.starts_with("HTTP/1.1 413 "));
+        assert!(oversized.contains("\r\nConnection: close\r\n"));
+        let next = request(b"GET /artifacts HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(next.starts_with("HTTP/1.1 200 "));
         shutdown.signal();
         let start = Instant::now();
         worker.join().unwrap();

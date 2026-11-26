@@ -6,6 +6,8 @@ mod inference;
 mod object_store;
 mod pipeline;
 mod relational;
+pub(crate) mod remote_mcp;
+pub use remote_mcp::RemoteMcpConfig;
 mod tests;
 mod vector;
 
@@ -47,6 +49,7 @@ pub use vector::{ManagedQdrantConfig, QdrantConfig, VectorStoreConfig};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub http: HttpConfig,
+    pub remote_mcp: Option<RemoteMcpConfig>,
     pub relational_store: RelationalStoreConfig,
     pub vector_store: VectorStoreConfig,
     pub object_store: ObjectStoreConfig,
@@ -60,6 +63,7 @@ impl AppConfig {
         let relational_store = RelationalStoreConfig::from_env()?;
         Ok(Self {
             http: HttpConfig::from_env()?,
+            remote_mcp: RemoteMcpConfig::from_env()?,
             vector_store: VectorStoreConfig::from_env(&relational_store)?,
             relational_store,
             object_store: ObjectStoreConfig::from_env()?,
@@ -126,7 +130,7 @@ impl AppConfig {
 
         toml::from_str(&content).map_err(|e| ConfigError::InvalidToml {
             path: path.to_path_buf(),
-            source: e,
+            span: e.span(),
         })
     }
 
@@ -180,6 +184,7 @@ impl AppConfig {
 
         Ok(Self {
             http,
+            remote_mcp: RemoteMcpConfig::load(file.remote_mcp)?,
             relational_store,
             vector_store,
             object_store,
@@ -477,6 +482,7 @@ impl AppConfig {
     /// Convert AppConfig to ConfigFile for serialization.
     fn to_config_file(&self) -> ConfigFile {
         ConfigFile {
+            remote_mcp: self.remote_mcp.as_ref().map(RemoteMcpConfig::to_section),
             database: Some(DatabaseSection {
                 store: Some(
                     match &self.relational_store {

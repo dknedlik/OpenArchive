@@ -161,6 +161,20 @@ Current provider families:
 - inference: stub, OpenAI, Gemini, Anthropic, Grok
 - embeddings: disabled, stub, Gemini, OpenAI
 
+## Remote MCP
+
+`open_archive serve` resolves remote OAuth secrets and mounts the optional
+Streamable HTTP adapter over the same application dispatcher used by stdio MCP.
+Synchronous workers enforce an absolute request-read deadline and reject remote
+bodies larger than 1 MiB at ingress. Each HTTP connection serves one request.
+A reverse proxy terminates TLS for public deployments.
+
+OAuth binds grants to the configured issuer and MCP resource. Owner consent and
+S256 PKCE authorize code exchange. The owner-only state file persists approved
+registrations, refresh hashes, and family revocations through atomic replacement.
+CIMD fetches check and pin all DNS results and disable redirects. Dynamic client
+registrations expire before approval, and consent slots are capped per client.
+
 ## Architectural Constraints
 
 The following constraints are intentional and should not be eroded casually:
