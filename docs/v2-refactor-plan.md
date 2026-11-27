@@ -23,7 +23,7 @@ independent read-only architecture review) and govern all phases below.
 - `DerivedObjectType` keeps only: **`Summary`**, **`Memory`**, **`Entity`**.
 - **Demote `Classification` to metadata**: store extracted classification tags
   on `SummaryObjectJson`, expose them on read projections for context-pack
-  assembly, and keep classification terms indexed for lexical search.
+  assembly, and make classification terms available to lexical search.
 - **Collapse `Relationship` nodes into `oa_archive_link` edges**: extracted
   entity/object relationships persist as typed graph edges rather than separate
   `oa_derived_object` rows.
@@ -156,7 +156,7 @@ independent read-only architecture review) and govern all phases below.
 
 ### Phase 4 — Remote Multi-Provider MCP Edge & Consolidation
 - [x] **4A. Remote Streamable HTTP MCP + OAuth 2.1**: shipped opt-in synchronous HTTP with bounded ingress, strict JSON-RPC envelopes, owner consent and S256 PKCE, CIMD and bounded DCR, issuer/resource-bound refresh rotation, and durable token-family revocation.
-- [ ] **4B. Background consolidation ("Living Dossiers")**: add periodic consolidation jobs rolling repeated episodic memories for a canonical entity/topic into a compact current-state `Summary` (`ScopeType::Global`, `About -> entity_id`) backed by `oa_object_support` / `Supports` links.
+- [x] **4B. Background consolidation ("Living Dossiers")**: reconciliation and periodic discovery enqueue deduplicated jobs that summarize active linked memories of a canonical entity. Dossiers are global inferred summaries with artifact and memory support, atomic revision history, CLI controls, and MCP entity-context surfacing.
 
 ---
 
@@ -165,7 +165,8 @@ independent read-only architecture review) and govern all phases below.
 | Capability / Store Trait | SQLite (Local) | Postgres | Oracle ADB 26ai |
 |---|---|---|---|
 | `ImportWriteStore` / `ArtifactReadStore` | V1 Done | V1 Done | V2 Done |
-| `EnrichmentJobLifecycleStore` (+ `ObjectReconcile`) | V2 Done | V2 Done | V2 Done |
+| `EnrichmentJobLifecycleStore` (+ `ObjectReconcile`, `EntityConsolidate`) | V2 Done | V2 Done | V2 Done |
+| `ConsolidationStore` (dossier discovery, support, and revisions) | V2 Done | V2 Done | V2 Done |
 | `DerivedMetadataWriteStore` (3-node + `oa_object_support`) | V2 Done | V2 Done | V2 Done |
 | `ArchiveSearchReadStore` / `ArtifactDetailReadStore` (unified) | V2 Done | V2 Done | V2 Done |
 | `DerivedObjectSearchStore` / `CrossArtifactReadStore` | V2 Done | V2 Done | V2 Done |

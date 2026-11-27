@@ -376,6 +376,29 @@ OAuth redirects require HTTPS or loopback HTTP to `localhost`, `127.0.0.1`, or
 `public_base_url` requires fresh consent. Revoking a token or replaying a rotated
 refresh token revokes the entire token family.
 
+### Living Dossiers
+
+The enrichment pipeline periodically refreshes current-state summaries for
+canonical entities with at least three eligible active linked memories. `get_entity_context`
+shows the current dossier alongside supporting artifacts and related memories.
+When the eligible memory count falls below the threshold, the pipeline retires
+the current dossier. Use `include_history` to see retired dossiers and older
+revisions. SQLite dry runs use a read-only database connection.
+
+```sh
+open_archive consolidate --dry-run --limit 50
+open_archive consolidate --entity-id <ID> --min-memories 2
+open_archive consolidate --enqueue-only
+open_archive enrich
+```
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `OA_CONSOLIDATION_ENABLED` | `true` | Schedule jobs after reconciliation and during periodic sweeps |
+| `OA_CONSOLIDATION_MIN_MEMORIES` | `3` | Minimum active linked memories for a dossier |
+| `OA_CONSOLIDATION_MAX_MEMORIES_PER_ENTITY` | `25` | Maximum memories sent to the processor per entity |
+| `OA_CONSOLIDATION_SWEEP_INTERVAL_SECS` | `300` | Seconds between bounded sweep pages |
+
 ### MCP Tools
 
 The current MCP surface includes:
@@ -389,8 +412,8 @@ The current MCP surface includes:
   Obsidian and markdown-style artifacts
 - `search_objects`: derived-object search with optional embedding-backed
   semantic ranking, recency/origin/corroboration blending, and `support_count`
-- `get_entity_context`: cross-artifact canonical entity dossier with supporting
-  artifacts and 1-hop typed `ArchiveLink` neighborhoods
+- `get_entity_context`: canonical entity context with a Living Dossier, supporting
+  artifacts, and 1-hop typed `ArchiveLink` neighborhoods
 - `get_topic_context`: ranked cross-artifact topic dossier combining matching
   entities, memories, summaries, graph links, and supporting artifacts
 - `list_artifacts`: filtered artifact browsing

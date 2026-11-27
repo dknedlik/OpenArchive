@@ -126,6 +126,13 @@ pub trait ArtifactProcessorFactory: Send + Sync {
         tier: EnrichmentTier,
     ) -> Result<Box<dyn ReconciliationProcessor>, ProcessorError>;
 
+    fn build_consolidation_processor(
+        &self,
+        _tier: EnrichmentTier,
+    ) -> Result<Box<dyn super::ConsolidationProcessor>, ProcessorError> {
+        Err(ProcessorError::ConsolidationUnavailable)
+    }
+
     fn build_batch_processor(
         &self,
         _tier: EnrichmentTier,

@@ -4,7 +4,10 @@ use crate::storage::types::{
     NewEnrichmentJob, PersistedEnrichmentBatch, RetryOutcome,
 };
 
-pub fn insert_job(client: &mut postgres::Client, j: &NewEnrichmentJob) -> StorageResult<()> {
+pub fn insert_job(
+    client: &mut impl postgres::GenericClient,
+    j: &NewEnrichmentJob,
+) -> StorageResult<()> {
     let job_type = j.job_type.as_str();
     let enrichment_tier = j.enrichment_tier.as_str();
     let job_status = j.job_status.as_str();

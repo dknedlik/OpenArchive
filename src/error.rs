@@ -277,6 +277,9 @@ pub enum DbError {
 
 #[derive(Debug, Error)]
 pub enum MigrationsError {
+    #[error("migration {filename} would leave invalid foreign keys")]
+    SqliteMigrationForeignKeyViolation { filename: String },
+
     #[error(transparent)]
     Db(#[from] DbError),
 
@@ -421,6 +424,13 @@ pub enum MigrationsError {
 
 #[derive(Debug, Error)]
 pub enum StorageError {
+    #[error("failed to {operation} for entity consolidation")]
+    Consolidation {
+        operation: &'static str,
+        #[source]
+        source: Box<dyn StdError + Send + Sync>,
+    },
+
     #[error(transparent)]
     Db(#[from] DbError),
 
@@ -800,6 +810,9 @@ pub enum EmbeddingError {
 #[derive(Debug, Error)]
 pub enum WorkerError {
     #[error(transparent)]
+    Storage(Box<StorageError>),
+
+    #[error(transparent)]
     Processor(#[from] crate::processor::ProcessorError),
 
     #[error("batch execution mode requires {stage} batch processor support")]
@@ -814,6 +827,12 @@ pub enum WorkerError {
         #[source]
         source: Box<std::io::Error>,
     },
+}
+
+impl From<StorageError> for WorkerError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(Box::new(error))
+    }
 }
 
 impl From<ConfigError> for OpenArchiveError {

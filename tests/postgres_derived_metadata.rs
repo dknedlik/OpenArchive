@@ -400,3 +400,28 @@ fn writes_archive_links_from_derivation_attempts() {
         Some("artifact_reconciliation".to_string())
     );
 }
+
+#[path = "support/consolidation.rs"]
+mod consolidation;
+
+#[test]
+#[ignore = "requires local Postgres; set OA_POSTGRES_INTEGRATION_TESTS=1 and OA_ALLOW_SCHEMA_RESET=1"]
+fn living_dossier_contract() {
+    let Some(harness) = harness() else { return };
+    let _guard = fixtures::lock_live_test();
+    harness.reset_schema();
+    let first = fixtures::make_test_import_fixture(&fixtures::unique_suffix("dossier-a"));
+    let second = fixtures::make_test_import_fixture(&fixtures::unique_suffix("dossier-b"));
+    harness.seed_artifact(&first);
+    harness.seed_artifact(&second);
+    let store = PostgresDerivedMetadataStore::new(harness.0.clone());
+    let read = std::sync::Arc::new(open_archive::storage::PostgresRetrievalReadStore::new(
+        harness.0.clone(),
+    ));
+    consolidation::exercise(
+        &store,
+        &store,
+        read,
+        &[first.artifact_id, second.artifact_id],
+    );
+}

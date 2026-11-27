@@ -372,21 +372,19 @@ pub mod postgres {
 
     fn apply_migration(client: &mut Client, migration: &Migration) -> MigrationsResult<()> {
         println!("applying {} {}", migration.version, migration.name);
-        client.batch_execute(&migration.sql).map_err(|source| {
+        let migration_error = |source| {
             MigrationsError::Db(crate::error::DbError::ConnectPostgres {
                 connection_string: "postgres".to_string(),
                 source: Box::new(source),
             })
-        })?;
-        client
-            .execute(
-                "INSERT INTO oa_schema_migration (version, name, filename, checksum, applied_at) VALUES ($1, $2, $3, $4, NOW())",
-                &[&migration.version, &migration.name, &migration.filename, &migration.checksum],
-            )
-            .map_err(|source| MigrationsError::Db(crate::error::DbError::ConnectPostgres {
-                connection_string: "postgres".to_string(),
-                source: Box::new(source),
-            }))?;
+        };
+        let mut tx = client.transaction().map_err(migration_error)?;
+        tx.batch_execute(&migration.sql).map_err(migration_error)?;
+        tx.execute(
+            "INSERT INTO oa_schema_migration (version, name, filename, checksum, applied_at) VALUES ($1, $2, $3, $4, NOW())",
+            &[&migration.version, &migration.name, &migration.filename, &migration.checksum],
+        ).map_err(migration_error)?;
+        tx.commit().map_err(migration_error)?;
         println!("applied {} {}", migration.version, migration.name);
         Ok(())
     }
@@ -427,7 +425,24 @@ pub mod sqlite {
         }
 
         for migration in pending {
-            apply_migration(&mut connection, &migration)?;
+            // SQLite requires foreign key enforcement to be toggled outside the transaction
+            // when rebuilding referenced tables. The connection is local to this migration.
+            let rebuild = migration.filename == "V002__living_dossiers.sql";
+            if rebuild {
+                connection
+                    .pragma_update(None, "foreign_keys", false)
+                    .map_err(|source| MigrationsError::LoadSqliteAppliedMigrations {
+                        source: Box::new(source),
+                    })?;
+            }
+            apply_migration(&mut connection, &migration, rebuild)?;
+            if rebuild {
+                connection
+                    .pragma_update(None, "foreign_keys", true)
+                    .map_err(|source| MigrationsError::LoadSqliteAppliedMigrations {
+                        source: Box::new(source),
+                    })?;
+            }
         }
 
         Ok(())
@@ -544,7 +559,11 @@ pub mod sqlite {
         Ok(map)
     }
 
-    fn apply_migration(connection: &mut Connection, migration: &Migration) -> MigrationsResult<()> {
+    fn apply_migration(
+        connection: &mut Connection,
+        migration: &Migration,
+        rebuild: bool,
+    ) -> MigrationsResult<()> {
         println!("applying {} {}", migration.version, migration.name);
         let tx = connection.transaction().map_err(|source| {
             MigrationsError::LoadSqliteAppliedMigrations {
@@ -559,6 +578,23 @@ pub mod sqlite {
                 source: Box::new(source),
             }
         })?;
+
+        if rebuild {
+            let violation: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|source| MigrationsError::LoadSqliteAppliedMigrations {
+                    source: Box::new(source),
+                })?;
+            if violation {
+                return Err(MigrationsError::SqliteMigrationForeignKeyViolation {
+                    filename: migration.filename.clone(),
+                });
+            }
+        }
 
         tx.execute(
             "INSERT INTO oa_schema_migration (version, name, filename, checksum, applied_at)

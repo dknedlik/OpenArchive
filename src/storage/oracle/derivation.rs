@@ -181,7 +181,12 @@ pub(super) fn supersede_active_inferred_derived_objects(
         source: Box::new(source),
     })?;
     conn.execute(
-        "DELETE FROM oa_object_support WHERE artifact_id = :1 AND origin_kind = 'inferred'",
+        "DELETE FROM oa_object_support WHERE artifact_id = :1 AND origin_kind = 'inferred'
+               AND NOT EXISTS (
+                   SELECT 1 FROM oa_derivation_run r
+                   WHERE r.derivation_run_id = oa_object_support.derivation_run_id
+                     AND r.run_type = 'entity_consolidation'
+               )",
         &[&artifact_id],
     )
     .map_err(|source| derivation_db_error("withdraw inferred object support", source))?;
@@ -211,7 +216,8 @@ pub(super) fn supersede_derived_object_by_id(
         "UPDATE oa_derived_object
          SET object_status = 'superseded'
          WHERE derived_object_id = :1 AND object_status = 'active'
-           AND origin_kind = 'inferred' AND derived_object_type <> 'entity'",
+           AND origin_kind = 'inferred' AND derived_object_type <> 'entity'
+               AND NOT (derived_object_type = 'summary' AND scope_type = 'global')",
         &[&object_id],
     )
     .map(|result| result.rows_affected() != 0)

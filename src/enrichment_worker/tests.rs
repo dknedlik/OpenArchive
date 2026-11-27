@@ -328,3 +328,34 @@ fn build_derivation_attempt_persists_three_node_types_and_typed_links() {
             && l.predicate.as_deref() == Some("uses")
     }));
 }
+
+#[test]
+fn artifact_reconciliation_links_memories_that_name_the_canonical_entity() {
+    let mut result = sample_extraction_result();
+    result.memories[0].body_text = "The OPENARCHIVE migration ran on SQLite.".into();
+
+    let mut unrelated = result.memories[0].clone();
+    unrelated.candidate_key = "unrelated".into();
+    unrelated.body_text = "SQLiteTools released another component.".into();
+    result.memories.push(unrelated);
+    let attempt =
+        build_derivation_attempt(&sample_claimed_job(), "artifact-1", &result, &[], false);
+    let memory_ids = attempt
+        .objects
+        .iter()
+        .filter(|object| object.object.payload.derived_object_type() == DerivedObjectType::Memory)
+        .map(|object| object.object.derived_object_id.as_str())
+        .collect::<Vec<_>>();
+    let links = attempt
+        .archive_links
+        .iter()
+        .filter(|link| {
+            link.link_type == ArchiveLinkType::About
+                && link.predicate.as_deref() == Some("entity_mention")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(links.len(), 2);
+    assert!(links
+        .iter()
+        .all(|link| link.source_object_id == memory_ids[0]));
+}

@@ -23,6 +23,8 @@
 pub mod archive_retrieval_store;
 pub mod artifact_store;
 mod composite_search_store;
+pub mod consolidation_store;
+pub use consolidation_store::ConsolidationStore;
 pub mod derivation_store;
 pub mod embedding_store;
 pub mod enrichment_state_store;

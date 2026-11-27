@@ -907,6 +907,7 @@ impl crate::storage::DerivedObjectSearchStore for FatBodyObjectSearchStore {
         let body = "x".repeat(self.body_chars);
         Ok((0..self.count)
             .map(|i| crate::storage::GraphRelatedEntry {
+                canonical_living_dossier: false,
                 archive_link_id: Some(format!("alink-{i}")),
                 direction: Some(crate::storage::LinkDirection::Outgoing),
                 derived_object_id: format!("n{i}"),
@@ -1078,6 +1079,7 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
             _limit: usize,
         ) -> crate::error::StorageResult<Vec<crate::storage::GraphRelatedEntry>> {
             Ok(vec![crate::storage::GraphRelatedEntry {
+                canonical_living_dossier: false,
                 archive_link_id: Some("link-1".to_string()),
                 direction: Some(crate::storage::LinkDirection::Incoming),
                 derived_object_id: "mem-long".to_string(),

@@ -116,6 +116,9 @@ pub(super) fn process_claimed_job(
         crate::storage::JobType::ObjectReconcile => {
             process_object_reconcile_job(worker_id, &claimed_job, ctx)
         }
+        crate::storage::JobType::EntityConsolidate => {
+            super::consolidate::process_entity_consolidate_job(worker_id, &claimed_job, ctx)
+        }
         crate::storage::JobType::DerivedObjectEmbed => process_embedding_job(
             worker_id,
             &claimed_job,

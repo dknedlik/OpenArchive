@@ -168,6 +168,13 @@ impl ArtifactProcessorFactory for StubProcessorFactory {
         Ok(Box::new(StubProcessor))
     }
 
+    fn build_consolidation_processor(
+        &self,
+        _tier: EnrichmentTier,
+    ) -> Result<Box<dyn ConsolidationProcessor>, ProcessorError> {
+        Ok(Box::new(StubConsolidationProcessor))
+    }
+
     fn build_reconciliation_processor(
         &self,
         _tier: EnrichmentTier,

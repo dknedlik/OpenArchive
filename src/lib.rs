@@ -10,6 +10,7 @@ pub mod enrichment_worker;
 pub mod error;
 pub mod extraction_chunking;
 pub mod http;
+mod ids;
 pub mod import_service;
 pub mod mcp;
 pub mod migrations;

@@ -1,3 +1,4 @@
+pub(super) mod consolidate;
 pub mod doctor;
 pub mod import;
 pub mod init;

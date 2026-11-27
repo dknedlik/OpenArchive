@@ -70,6 +70,10 @@ fn clear_test_env() {
         "OA_HTTP_BIND",
         "OA_HTTP_REQUEST_WORKERS",
         "OA_ENRICHMENT_WORKERS",
+        "OA_CONSOLIDATION_ENABLED",
+        "OA_CONSOLIDATION_MIN_MEMORIES",
+        "OA_CONSOLIDATION_MAX_MEMORIES_PER_ENTITY",
+        "OA_CONSOLIDATION_SWEEP_INTERVAL_SECS",
         "OA_DIRECT_EXTRACT_WORKERS",
         "OA_DIRECT_RECONCILE_WORKERS",
         "OA_DIRECT_EMBEDDING_WORKERS",
@@ -996,4 +1000,35 @@ fn invalid_remote_mcp_toml_diagnostics_never_include_pasted_secrets() {
         assert!(!format!("{error}").contains(sentinel));
         assert!(!format!("{error:?}").contains(sentinel));
     }
+}
+
+#[test]
+fn consolidation_defaults_overrides_and_invalid_values() {
+    let _guard = env_lock();
+    clear_test_env();
+    assert_eq!(
+        EnrichmentPipelineConfig::from_env().unwrap().consolidation,
+        ConsolidationConfig {
+            enabled: true,
+            min_memories: 3,
+            max_memories_per_entity: 25,
+            sweep_interval_secs: 300,
+        }
+    );
+    std::env::set_var("OA_CONSOLIDATION_ENABLED", "false");
+    std::env::set_var("OA_CONSOLIDATION_MIN_MEMORIES", "4");
+    std::env::set_var("OA_CONSOLIDATION_MAX_MEMORIES_PER_ENTITY", "12");
+    std::env::set_var("OA_CONSOLIDATION_SWEEP_INTERVAL_SECS", "60");
+    assert_eq!(
+        EnrichmentPipelineConfig::from_env().unwrap().consolidation,
+        ConsolidationConfig {
+            enabled: false,
+            min_memories: 4,
+            max_memories_per_entity: 12,
+            sweep_interval_secs: 60,
+        }
+    );
+    std::env::set_var("OA_CONSOLIDATION_SWEEP_INTERVAL_SECS", "0");
+    assert!(EnrichmentPipelineConfig::from_env().is_err());
+    clear_test_env();
 }

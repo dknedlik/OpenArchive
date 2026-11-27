@@ -16,21 +16,26 @@ use open_archive::config::{
 use open_archive::enrichment_worker::{start_enrichment_pipeline, EnrichmentPipelineResources};
 use open_archive::migrations;
 use open_archive::object_store::StoredObject;
-use open_archive::processor::StubProcessorFactory;
+use open_archive::processor::{
+    ArtifactProcessor, ArtifactProcessorFactory, ConsolidationProcessor,
+    ConsolidationProcessorInput, ConsolidationProcessorOutput, ProcessorError,
+    ReconciliationProcessor, StubConsolidationProcessor, StubProcessorFactory,
+};
 use open_archive::shutdown::ShutdownToken;
 use open_archive::storage::{
     ArchiveLinkType, ArtifactClass, ArtifactDetailReadStore, ArtifactExtractPayload,
-    ArtifactStatus, ClassificationTag, CrossArtifactReadStore, DerivationRunStatus,
-    DerivationRunType, DerivedMetadataWriteStore, DerivedObjectLookupStore, DerivedObjectPayload,
-    DerivedObjectSearchStore, DerivedObjectType, EnrichmentJobLifecycleStore, EnrichmentStatus,
-    EntityObjectJson, ImportStatus, ImportWriteStore, InputScopeType, JobStatus, JobType,
-    LinkDirection, NewAgentEntity, NewAgentMemory, NewArchiveLink, NewArtifact, NewDerivationRun,
-    NewDerivedObject, NewEnrichmentJob, NewImport, NewImportObjectRef, NewObjectSupport,
-    NewSegment, ObjectSearchFilters, ObjectStatus, OriginKind, PayloadFormat, ReviewWriteStore,
-    ScopeType, SegmentType, SourceType, SqliteArtifactReadStore, SqliteDerivedMetadataStore,
-    SqliteEnrichmentJobStore, SqliteImportWriteStore, SqliteRetrievalReadStore,
-    SqliteWritebackStore, SummaryObjectJson, VisibilityStatus, WriteArtifactSet,
-    WriteDerivationAttempt, WriteDerivedObject, WriteImportSet, WritebackAction, WritebackOptions,
+    ArtifactStatus, ClassificationTag, ConsolidationStore, CrossArtifactReadStore,
+    DerivationRunStatus, DerivationRunType, DerivedMetadataWriteStore, DerivedObjectLookupStore,
+    DerivedObjectPayload, DerivedObjectSearchStore, DerivedObjectType, EnrichmentJobLifecycleStore,
+    EnrichmentStatus, EnrichmentTier, EntityObjectJson, ImportStatus, ImportWriteStore,
+    InputScopeType, JobStatus, JobType, LinkDirection, NewAgentEntity, NewAgentMemory,
+    NewArchiveLink, NewArtifact, NewDerivationRun, NewDerivedObject, NewEnrichmentJob, NewImport,
+    NewImportObjectRef, NewObjectSupport, NewSegment, ObjectSearchFilters, ObjectStatus,
+    OriginKind, PayloadFormat, ReviewWriteStore, ScopeType, SegmentType, SourceType,
+    SqliteArtifactReadStore, SqliteDerivedMetadataStore, SqliteEnrichmentJobStore,
+    SqliteImportWriteStore, SqliteRetrievalReadStore, SqliteWritebackStore, SummaryObjectJson,
+    VisibilityStatus, WriteArtifactSet, WriteDerivationAttempt, WriteDerivedObject, WriteImportSet,
+    WritebackAction, WritebackOptions,
 };
 
 static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -42,6 +47,12 @@ struct TempSqliteDb {
 
 impl TempSqliteDb {
     fn create(label: &str) -> Self {
+        let db = Self::unmigrated(label);
+        migrations::sqlite::migrate(&db.config).expect("sqlite migration should succeed");
+        db
+    }
+
+    fn unmigrated(label: &str) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -58,7 +69,6 @@ impl TempSqliteDb {
             path: path.clone(),
             busy_timeout: Duration::from_secs(5),
         };
-        migrations::sqlite::migrate(&config).expect("sqlite migration should succeed");
         Self { config, path }
     }
 }
@@ -581,6 +591,7 @@ fn reenrichment_preserves_live_mcp_memories_and_other_artifact_support() {
                             title: Some("Summary A v1".to_string()),
                             body_text: "First summary".to_string(),
                             object_json: Some(SummaryObjectJson {
+                                dossier: None,
                                 summary_kind: Some("artifact".to_string()),
                                 summary_version: Some("v2".to_string()),
                                 classifications: Vec::new(),
@@ -698,6 +709,7 @@ fn reenrichment_preserves_live_mcp_memories_and_other_artifact_support() {
                         title: Some("Summary A v2".to_string()),
                         body_text: "Refreshed summary".to_string(),
                         object_json: Some(SummaryObjectJson {
+                            dossier: None,
                             summary_kind: Some("artifact".to_string()),
                             summary_version: Some("v2".to_string()),
                             classifications: Vec::new(),
@@ -926,6 +938,7 @@ fn global_entities_and_summary_classifications_searchable_via_fts5_and_context_p
                         title: Some("Research Notes".to_string()),
                         body_text: "Discussion of synaptic plasticity.".to_string(),
                         object_json: Some(SummaryObjectJson {
+                            dossier: None,
                             summary_kind: Some("artifact".to_string()),
                             summary_version: Some("v2".to_string()),
                             classifications: vec![ClassificationTag {
@@ -1085,6 +1098,7 @@ fn object_reconcile_links_sibling_memories_within_same_mcp_live_session() {
 
     // Run real ObjectReconcile worker briefly and verify it links mem-sib-2 --Supports--> mem-sib-1!
     let pipeline_config = EnrichmentPipelineConfig {
+        consolidation: Default::default(),
         poll_interval: Duration::from_millis(15),
         direct: DirectPipelineModeConfig {
             extract_workers: 0,
@@ -1115,6 +1129,7 @@ fn object_reconcile_links_sibling_memories_within_same_mcp_live_session() {
         &pipeline_config,
         InferenceExecutionMode::Direct,
         EnrichmentPipelineResources {
+            consolidation_store: None,
             job_store: job_store.clone(),
             read_store: Arc::new(SqliteArtifactReadStore::new(db.config.clone())),
             state_store: Arc::new(SqliteDerivedMetadataStore::new(db.config.clone())),
@@ -1794,4 +1809,647 @@ fn subject_context_retrieves_entity_and_topic_across_artifacts_with_history() {
         .any(|m| m.derived_object_id == new_mem.derived_object_id));
     assert!(!topic_ctx.links.is_empty());
     assert_eq!(topic_ctx.supporting_artifacts.len(), 2);
+}
+
+#[path = "support/consolidation.rs"]
+mod consolidation;
+
+#[test]
+fn living_dossier_contract_covers_global_search_revisions_and_provenance() {
+    let db = TempSqliteDb::create("dossier_contract");
+    let artifacts = [
+        seed_imported_artifact(&db.config, "dossier-a"),
+        seed_imported_artifact(&db.config, "dossier-b"),
+    ];
+    let store = SqliteDerivedMetadataStore::new(db.config.clone());
+    let read = Arc::new(SqliteRetrievalReadStore::new(db.config.clone()));
+    let (prior, current) = consolidation::exercise(&store, &store, read, &artifacts);
+
+    let conn = open_archive::sqlite_db::connect(&db.config).unwrap();
+    let count = |sql, id: &str| {
+        conn.query_row(sql, [id], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(
+        "SELECT COUNT(*) FROM oa_derivation_run r JOIN oa_derived_object d USING (derivation_run_id)
+         WHERE d.derived_object_id = ?1 AND r.artifact_id IS NULL
+           AND run_type = 'entity_consolidation' AND input_scope_type = 'global'",
+        &current,
+    ), 1);
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM oa_archive_link WHERE target_object_id = ?1
+         AND link_type = 'supports' AND predicate = 'consolidated_into' AND invalidated_at IS NULL",
+            &current,
+        ),
+        3
+    );
+    assert_eq!(count(
+        "SELECT COUNT(*) FROM oa_archive_link WHERE target_object_id = ?1
+         AND link_type = 'supports' AND predicate = 'consolidated_into' AND invalidated_at IS NOT NULL",
+        &prior,
+    ), 3);
+    assert_eq!(count(
+        "SELECT COUNT(*) FROM oa_archive_link WHERE source_object_id = ?1 AND link_type = 'supersedes'",
+        &current,
+    ), 1);
+    assert_eq!(count(
+        "SELECT COUNT(*) FROM oa_enrichment_job WHERE artifact_id IS NULL AND job_type = 'derived_object_embed'
+          AND json_extract(payload_json, '$.objects[0].derived_object_id') = ?1
+          AND json_extract(payload_json, '$.objects[0].scope_type') = 'global'",
+        &current,
+    ), 1);
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM oa_derived_object WHERE derived_object_id = ?1
+         AND origin_kind = 'agent_contributed' AND object_status = 'active'",
+            "dossier-contract-memory-0",
+        ),
+        1
+    );
+}
+
+#[test]
+fn living_dossier_v002_preserves_existing_enrichment_foreign_keys() {
+    use sha2::{Digest, Sha256};
+
+    let db = TempSqliteDb::unmigrated("dossier_upgrade");
+    let v1 = include_str!("../sql/sqlite/migrations/V001__current_schema.sql");
+    let conn = open_archive::sqlite_db::connect(&db.config).unwrap();
+    conn.execute_batch(v1).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE oa_schema_migration (
+             version TEXT PRIMARY KEY, name TEXT NOT NULL, filename TEXT NOT NULL,
+             checksum TEXT NOT NULL, applied_at TEXT NOT NULL
+         )",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO oa_schema_migration VALUES ('001', 'current schema', 'V001__current_schema.sql', ?1, 'now')",
+        [format!("{:x}", Sha256::digest(v1))],
+    ).unwrap();
+    let artifact_id = seed_imported_artifact(&db.config, "dossier-upgrade");
+    let store = SqliteDerivedMetadataStore::new(db.config.clone());
+    consolidation::seed_memory(&store, &artifact_id, 0, OriginKind::Inferred);
+    conn.execute(
+        "UPDATE oa_derivation_run SET job_id = 'job-dossier-upgrade' WHERE artifact_id = ?1",
+        [&artifact_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO oa_enrichment_job
+         (job_id, job_type, job_status, spawned_by_job_id, payload_json)
+         VALUES ('child', 'derived_object_embed', 'pending', 'job-dossier-upgrade', '{}')",
+        [],
+    )
+    .unwrap();
+
+    migrations::sqlite::migrate(&db.config).unwrap();
+    migrations::sqlite::check(&db.config).unwrap();
+    let run_job: String = conn
+        .query_row(
+            "SELECT job_id FROM oa_derivation_run WHERE artifact_id = ?1",
+            [&artifact_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(run_job, "job-dossier-upgrade");
+    let child_parent: String = conn
+        .query_row(
+            "SELECT spawned_by_job_id FROM oa_enrichment_job WHERE job_id = 'child'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(child_parent, run_job);
+    let violations: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(violations, 0);
+    assert!(conn
+        .execute(
+            "DELETE FROM oa_enrichment_job WHERE job_id = ?1",
+            [&run_job]
+        )
+        .is_err());
+}
+
+struct ChangeEvidenceDuringInference(SqliteConfig);
+
+impl ArtifactProcessorFactory for ChangeEvidenceDuringInference {
+    fn build(&self, tier: EnrichmentTier) -> Result<Box<dyn ArtifactProcessor>, ProcessorError> {
+        StubProcessorFactory.build(tier)
+    }
+
+    fn build_reconciliation_processor(
+        &self,
+        tier: EnrichmentTier,
+    ) -> Result<Box<dyn ReconciliationProcessor>, ProcessorError> {
+        StubProcessorFactory.build_reconciliation_processor(tier)
+    }
+
+    fn build_consolidation_processor(
+        &self,
+        _: EnrichmentTier,
+    ) -> Result<Box<dyn ConsolidationProcessor>, ProcessorError> {
+        Ok(Box::new(Self(self.0.clone())))
+    }
+}
+
+impl ConsolidationProcessor for ChangeEvidenceDuringInference {
+    fn consolidate(
+        &self,
+        input: &ConsolidationProcessorInput<'_>,
+    ) -> Result<ConsolidationProcessorOutput, ProcessorError> {
+        let conn = open_archive::sqlite_db::connect(&self.0).unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE oa_derived_object SET valid_from = '2000-01-01T00:00:00Z'
+             WHERE derived_object_id = 'dossier-contract-memory-0' AND valid_from IS NULL",
+                [],
+            )
+            .unwrap();
+        if changed == 1 {
+            let store = SqliteDerivedMetadataStore::new(self.0.clone());
+            assert!(!store
+                .enqueue_consolidation(
+                    &open_archive::storage::consolidation_store::EntityConsolidatePayload {
+                        entity_id: consolidation::ENTITY_ID.into(),
+                        trigger: "changed_while_running".into(),
+                        min_memories: None,
+                    },
+                    3,
+                    25
+                )
+                .unwrap());
+        }
+        StubConsolidationProcessor.consolidate(input)
+    }
+}
+
+#[test]
+fn living_dossier_worker_executes_in_direct_and_batch_modes() {
+    use open_archive::storage::consolidation_store::EntityConsolidatePayload;
+
+    for (mode, change_evidence) in [
+        (InferenceExecutionMode::Direct, false),
+        (InferenceExecutionMode::Batch, false),
+        (InferenceExecutionMode::Direct, true),
+    ] {
+        let db = TempSqliteDb::create("dossier_worker");
+        let store = Arc::new(SqliteDerivedMetadataStore::new(db.config.clone()));
+        for i in 0..3 {
+            let artifact = seed_imported_artifact(&db.config, &format!("dossier-worker-{i}"));
+            consolidation::seed_memory(store.as_ref(), &artifact, i, OriginKind::Inferred);
+        }
+        let payload = EntityConsolidatePayload {
+            entity_id: consolidation::ENTITY_ID.into(),
+            trigger: "contract".into(),
+            min_memories: None,
+        };
+        let enqueue = || store.enqueue_consolidation(&payload, 3, 25).unwrap();
+        if mode == InferenceExecutionMode::Direct {
+            // Both contenders must observe one durable job between them.
+            let (a, b) = std::thread::scope(|scope| {
+                let a = scope.spawn(enqueue);
+                let b = scope.spawn(enqueue);
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_ne!(a, b);
+        }
+        let config = EnrichmentPipelineConfig {
+            poll_interval: Duration::from_millis(10),
+            direct: DirectPipelineModeConfig {
+                extract_workers: 0,
+                reconcile_workers: 0,
+                embedding_workers: 0,
+            },
+            batch: BatchPipelineModeConfig {
+                extract_workers: 0,
+                extract: StageConfig {
+                    batch_size: 1,
+                    max_concurrent_batches: 1,
+                },
+                reconcile_workers: 0,
+                reconcile: StageConfig {
+                    batch_size: 1,
+                    max_concurrent_batches: 1,
+                },
+                embedding_workers: 0,
+            },
+            chunking: ExtractionChunkingConfig {
+                max_segments_per_chunk: 20,
+                chunk_overlap_segments: 4,
+                max_chars_per_chunk: 25_000,
+            },
+            consolidation: open_archive::config::ConsolidationConfig {
+                enabled: !change_evidence,
+                ..Default::default()
+            },
+        };
+        let shutdown = ShutdownToken::new();
+        let factory: Arc<dyn ArtifactProcessorFactory> = if change_evidence {
+            Arc::new(ChangeEvidenceDuringInference(db.config.clone()))
+        } else {
+            Arc::new(StubProcessorFactory)
+        };
+        let workers = start_enrichment_pipeline(
+            &config,
+            mode,
+            EnrichmentPipelineResources {
+                consolidation_store: Some(store.clone()),
+                job_store: Arc::new(SqliteEnrichmentJobStore::new(db.config.clone())),
+                read_store: Arc::new(SqliteArtifactReadStore::new(db.config.clone())),
+                state_store: store.clone(),
+                derived_store: store.clone(),
+                cross_artifact_store: None,
+                lookup_store: None,
+                writeback_store: None,
+                embedding_store: None,
+                embedding_provider: None,
+            },
+            shutdown.clone(),
+            factory,
+        )
+        .unwrap();
+        let conn = open_archive::sqlite_db::connect(&db.config).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let expected = if change_evidence { (2, 2) } else { (1, 1) };
+        let completed = loop {
+            let statuses: (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COUNT(CASE WHEN job_status = 'completed' THEN 1 END)
+                 FROM oa_enrichment_job WHERE job_type = 'entity_consolidate'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            if statuses.1 >= expected.1 || std::time::Instant::now() >= deadline {
+                break statuses;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        shutdown.signal();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(completed, expected, "{mode:?}");
+        if change_evidence {
+            let follow_ups: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM oa_enrichment_job WHERE job_type = 'entity_consolidate'
+                 AND json_extract(payload_json, '$.trigger') = 'post_completion'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(follow_ups, 1);
+        }
+        let material = store
+            .load_consolidation_material(consolidation::ENTITY_ID, 25)
+            .unwrap()
+            .unwrap();
+        assert!(material.current_dossier.is_some());
+        assert!(!material.needs_consolidation(3));
+    }
+}
+
+#[test]
+fn living_dossier_revises_for_validity_edits_and_retires_below_threshold() {
+    use open_archive::app::subject_context::{EntityContextRequest, SubjectContextService};
+    use open_archive::enrichment_worker::consolidate_entity;
+    use open_archive::storage::consolidation_store::PersistDossierOutcome;
+    use open_archive::storage::UpdateObjectStatus;
+
+    let db = TempSqliteDb::create("dossier_validity");
+    let store = SqliteDerivedMetadataStore::new(db.config.clone());
+    for i in 0..3 {
+        let artifact = seed_imported_artifact(&db.config, &format!("dossier-validity-{i}"));
+        consolidation::seed_memory(&store, &artifact, i, OriginKind::Inferred);
+    }
+    let config = open_archive::config::ConsolidationConfig {
+        max_memories_per_entity: 1,
+        ..Default::default()
+    };
+    let run = |factory: &dyn ArtifactProcessorFactory| {
+        consolidate_entity(
+            &store,
+            factory,
+            &config,
+            consolidation::ENTITY_ID,
+            EnrichmentTier::Default,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    assert_eq!(run(&StubProcessorFactory), PersistDossierOutcome::Written);
+
+    let load = || {
+        store
+            .load_consolidation_material(consolidation::ENTITY_ID, 1)
+            .unwrap()
+            .unwrap()
+    };
+    let initial = load();
+    let selected = &initial.memories[0].object.id;
+    let unselected = (0..3)
+        .map(|i| format!("dossier-contract-memory-{i}"))
+        .filter(|id| id != selected)
+        .find(|id| !id.ends_with("-1"))
+        .unwrap();
+    let conn = open_archive::sqlite_db::connect(&db.config).unwrap();
+    for sql in [
+        "UPDATE oa_derived_object SET valid_from = '2000-01-01T00:00:00Z' WHERE derived_object_id = ?1",
+        "UPDATE oa_derived_object SET valid_to = '9999-01-01T00:00:00Z' WHERE derived_object_id = ?1",
+        "UPDATE oa_archive_link SET valid_from = '2001-01-01T00:00:00Z'
+         WHERE source_object_id = ?1 AND link_type = 'about'",
+        "UPDATE oa_archive_link SET valid_to = '9998-01-01T00:00:00Z'
+         WHERE source_object_id = ?1 AND link_type = 'about'",
+        "UPDATE oa_derived_object SET body_text = 'Revised lens evidence' WHERE derived_object_id = ?1",
+    ] {
+        let prior = load();
+        assert_eq!(conn.execute(sql, [&unselected]).unwrap(), 1);
+        let changed = load();
+        assert_eq!(changed.memory_count, 3);
+        assert_eq!(&changed.memories[0].object.id, selected);
+        assert_ne!(changed.fingerprint, prior.fingerprint);
+        assert_eq!(run(&StubProcessorFactory), PersistDossierOutcome::Written);
+        assert_ne!(load().current_dossier.unwrap().id, prior.current_dossier.unwrap().id);
+    }
+
+    for (sql, id) in [
+        ("UPDATE oa_derived_object SET valid_to = '2000-01-02T00:00:00Z' WHERE derived_object_id = ?1",
+            &unselected),
+        ("UPDATE oa_derived_object SET valid_from = '9999-01-01T00:00:00Z' WHERE derived_object_id = ?1",
+            selected),
+    ] {
+        conn.execute(sql, [id]).unwrap();
+    }
+    assert_eq!(load().memory_count, 1);
+    conn.execute(
+        "UPDATE oa_derived_object SET valid_from = NULL, valid_to = NULL",
+        [],
+    )
+    .unwrap();
+
+    let dossier_id = load().current_dossier.unwrap().id;
+    let writeback = WritebackService::new(Arc::new(SqliteWritebackStore::new(db.config.clone())));
+    writeback
+        .update_object_status(UpdateObjectStatus {
+            derived_object_id: unselected,
+            new_status: ObjectStatus::Rejected,
+            replacement_object_id: None,
+            contributed_by: None,
+        })
+        .unwrap();
+    assert_eq!(load().memory_count, 2);
+    assert_eq!(
+        store
+            .discover_consolidation(None, 3, 1, 10)
+            .unwrap()
+            .eligible_entity_ids,
+        [consolidation::ENTITY_ID]
+    );
+    struct NoInference;
+    impl ArtifactProcessorFactory for NoInference {
+        fn build(&self, _: EnrichmentTier) -> Result<Box<dyn ArtifactProcessor>, ProcessorError> {
+            panic!("unexpected artifact inference");
+        }
+
+        fn build_reconciliation_processor(
+            &self,
+            _: EnrichmentTier,
+        ) -> Result<Box<dyn ReconciliationProcessor>, ProcessorError> {
+            panic!("unexpected reconciliation inference");
+        }
+    }
+    assert_eq!(run(&NoInference), PersistDossierOutcome::Written);
+    assert_eq!(run(&NoInference), PersistDossierOutcome::Unchanged);
+
+    let read = Arc::new(SqliteRetrievalReadStore::new(db.config.clone()));
+    let context = SubjectContextService::new(read.clone(), None);
+    for include_history in [false, true] {
+        let result = context
+            .get_entity_context(EntityContextRequest {
+                derived_object_id: Some(consolidation::ENTITY_ID.into()),
+                include_history,
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(result.living_dossier.is_none());
+        let retired = result
+            .summaries
+            .iter()
+            .find(|summary| summary.derived_object_id == dossier_id);
+        assert_eq!(retired.is_some(), include_history);
+        if let Some(summary) = retired {
+            assert_eq!(summary.object_status, ObjectStatus::Superseded);
+            assert!(summary.invalidated_at.is_some());
+        }
+    }
+    assert!(read
+        .search_objects(
+            &ObjectSearchFilters {
+                query: Some("telescope".into()),
+                object_type: Some(DerivedObjectType::Summary),
+                ..Default::default()
+            },
+            10
+        )
+        .unwrap()
+        .is_empty());
+    let archive_results = ArchiveSearchService::new(read)
+        .search(ArchiveSearchRequest {
+            query_text: "telescope".into(),
+            limit: 20,
+            filters: Default::default(),
+        })
+        .unwrap();
+    assert!(!archive_results.hits.iter().any(|hit| matches!(
+        &hit.match_kind,
+        SearchMatchKind::DerivedObject { derived_object_id, .. } if derived_object_id == &dossier_id
+    )));
+    let active_edges: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM oa_archive_link WHERE link_type IN ('about', 'supports')
+         AND invalidated_at IS NULL AND (source_object_id = ?1 OR target_object_id = ?1)",
+            [&dossier_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_edges, 0);
+}
+
+#[test]
+fn living_dossier_survives_reconciliation_and_cannot_claim_another_entity() {
+    use open_archive::app::subject_context::{EntityContextRequest, SubjectContextService};
+    use open_archive::domain::SourceTimestamp;
+    use open_archive::enrichment_worker::consolidate_entity;
+
+    let db = TempSqliteDb::create("dossier_owner");
+    let store = SqliteDerivedMetadataStore::new(db.config.clone());
+    let artifact_id = seed_imported_artifact(&db.config, "dossier-owner");
+    consolidation::seed_memory(&store, &artifact_id, 0, OriginKind::AgentContributed);
+    let config = open_archive::config::ConsolidationConfig {
+        min_memories: 1,
+        ..Default::default()
+    };
+    let consolidate = |entity_id| {
+        consolidate_entity(
+            &store,
+            &StubProcessorFactory,
+            &config,
+            entity_id,
+            EnrichmentTier::Default,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let read = Arc::new(SqliteRetrievalReadStore::new(db.config.clone()));
+    let context = SubjectContextService::new(read.clone(), None);
+    let get = |id: &str| {
+        context
+            .get_entity_context(EntityContextRequest {
+                derived_object_id: Some(id.into()),
+                limit: 1,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    consolidate(consolidation::ENTITY_ID);
+    let dossier_id = get(consolidation::ENTITY_ID)
+        .living_dossier
+        .unwrap()
+        .derived_object_id;
+
+    let now = SourceTimestamp::from(chrono::Utc::now());
+    store
+        .write_derivation_attempt(WriteDerivationAttempt {
+            run: NewDerivationRun {
+                derivation_run_id: "hostile-reconciliation".into(),
+                artifact_id: Some(artifact_id),
+                job_id: None,
+                run_type: DerivationRunType::ArtifactReconciliation,
+                pipeline_name: "reconciliation".into(),
+                pipeline_version: "1".into(),
+                provider_name: None,
+                model_name: None,
+                prompt_version: None,
+                run_status: DerivationRunStatus::Completed,
+                input_scope_type: InputScopeType::Artifact,
+                input_scope_json: "{}".into(),
+                started_at: now.clone(),
+                completed_at: Some(now),
+                error_message: None,
+            },
+            objects: vec![],
+            superseded_object_ids: vec![dossier_id.clone()],
+            archive_links: vec![],
+            supports: vec![],
+            embed_job: None,
+        })
+        .unwrap();
+    assert_eq!(
+        get(consolidation::ENTITY_ID)
+            .living_dossier
+            .unwrap()
+            .derived_object_id,
+        dossier_id
+    );
+
+    let writeback = WritebackService::new(Arc::new(SqliteWritebackStore::new(db.config.clone())));
+    let entity_b = writeback
+        .store_entity(NewAgentEntity {
+            derived_object_id: "dossier-other-entity".into(),
+            artifact_id: None,
+            title: "Other entity".into(),
+            body_text: "Another subject".into(),
+            entity_type: "concept".into(),
+            candidate_key: Some("entity:concept:dossier-other-entity".into()),
+            contributed_by: None,
+        })
+        .unwrap()
+        .derived_object_id;
+    let link = |id: &str, source: &str, predicate: Option<&str>| {
+        writeback
+            .store_link(NewArchiveLink {
+                archive_link_id: id.into(),
+                source_object_id: source.into(),
+                target_object_id: entity_b.clone(),
+                link_type: ArchiveLinkType::About,
+                predicate: predicate.map(str::to_owned),
+                confidence_score: None,
+                rationale: None,
+                contributed_by: None,
+                valid_from: None,
+                valid_to: None,
+            })
+            .unwrap()
+    };
+    let foreign_link = link("foreign-dossier-edge", &dossier_id, Some("living_dossier"));
+    let wrong_owner = get(&entity_b);
+    assert!(wrong_owner.living_dossier.is_none());
+    assert_eq!(wrong_owner.summaries[0].derived_object_id, dossier_id);
+
+    link("proper-evidence-edge", "dossier-contract-memory-0", None);
+    consolidate(&entity_b);
+    let conn = open_archive::sqlite_db::connect(&db.config).unwrap();
+    conn.execute(
+        "UPDATE oa_archive_link SET created_at = '9999-01-01T00:00:00Z' WHERE archive_link_id = ?1",
+        [&foreign_link],
+    )
+    .unwrap();
+    let proper = get(&entity_b).living_dossier.unwrap();
+    assert_ne!(proper.derived_object_id, dossier_id);
+    let canonical =
+        DerivedObjectSearchStore::load_object_by_id(read.as_ref(), &proper.derived_object_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(canonical.candidate_key, Some(format!("dossier:{entity_b}")));
+}
+
+#[test]
+fn consolidate_dry_run_preserves_sqlite_journal_mode() {
+    let db = TempSqliteDb::create("consolidate_dry_run");
+    let artifact = seed_imported_artifact(&db.config, "dry-run");
+    let store = SqliteDerivedMetadataStore::new(db.config.clone());
+    consolidation::seed_memory(&store, &artifact, 0, OriginKind::Inferred);
+    let conn = rusqlite::Connection::open(&db.path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(conn);
+    let mut permissions = std::fs::metadata(&db.path).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&db.path, permissions).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_open_archive"))
+        .current_dir(db.path.parent().unwrap())
+        .args(["consolidate", "--dry-run", "--min-memories", "1"])
+        .env("OA_RELATIONAL_STORE", "sqlite")
+        .env("OA_SQLITE_PATH", &db.path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("scanned=1") && stdout.contains("eligible=1"),
+        "{stdout}"
+    );
+    let conn = open_archive::sqlite_db::connect_read_only(&db.config).unwrap();
+    assert!(conn.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+    let mode: String = conn
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
 }

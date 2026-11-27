@@ -28,6 +28,8 @@ pub struct EntityContextRequest {
 pub struct EntityContextResponse {
     pub found: bool,
     pub entity: Option<DerivedObjectSearchResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub living_dossier: Option<GraphRelatedEntry>,
     pub supporting_artifacts: Vec<SupportingArtifactSummary>,
     pub memories: Vec<GraphRelatedEntry>,
     pub summaries: Vec<GraphRelatedEntry>,
@@ -40,6 +42,7 @@ impl EntityContextResponse {
         Self {
             found: false,
             entity: None,
+            living_dossier: None,
             supporting_artifacts: vec![],
             memories: vec![],
             summaries: vec![],
@@ -139,21 +142,29 @@ impl SubjectContextService {
             request.include_history,
             limit,
         )?;
+        let mut living_dossier = None;
         let mut memories = Vec::new();
         let mut summaries = Vec::new();
         let mut related_entities = Vec::new();
         for n in neighbors {
             match n.derived_object_type {
                 DerivedObjectType::Memory => memories.push(n),
+                DerivedObjectType::Summary if n.canonical_living_dossier => {
+                    living_dossier.get_or_insert(n);
+                }
                 DerivedObjectType::Summary => summaries.push(n),
                 DerivedObjectType::Entity => related_entities.push(n),
             }
+        }
+        if let Some(dossier) = &living_dossier {
+            summaries.retain(|summary| summary.derived_object_id != dossier.derived_object_id);
         }
         let mut ids = vec![entity.derived_object_id.clone()];
         ids.extend(
             memories
                 .iter()
                 .chain(&summaries)
+                .chain(&living_dossier)
                 .filter(|n| n.object_status == crate::storage::ObjectStatus::Active)
                 .map(|n| n.derived_object_id.clone()),
         );
@@ -162,6 +173,7 @@ impl SubjectContextService {
         Ok(EntityContextResponse {
             found: true,
             entity: Some(entity),
+            living_dossier,
             supporting_artifacts,
             memories,
             summaries,
@@ -410,6 +422,7 @@ mod tests {
         link_type: ArchiveLinkType,
     ) -> GraphRelatedEntry {
         GraphRelatedEntry {
+            canonical_living_dossier: false,
             archive_link_id: Some(link_id.to_string()),
             direction: Some(LinkDirection::Incoming),
             derived_object_id: neighbor_id.to_string(),

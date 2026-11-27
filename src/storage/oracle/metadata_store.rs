@@ -1,3 +1,9 @@
+use crate::storage::consolidation_store::{
+    discover, enqueue, load_material, source_entities, storage_error, AttemptInput,
+    ConsolidationMaterial, ConsolidationPage, ConsolidationQueries, ConsolidationSource,
+    ConsolidationStore, ConsolidationWrite, EntityConsolidatePayload, PersistDossierOutcome,
+    CANONICAL_ENTITY, RETIRE_DOSSIER, RETIRE_DOSSIER_EDGES,
+};
 use serde::de::DeserializeOwned;
 
 use crate::config::OracleConfig;
@@ -55,9 +61,26 @@ impl DerivedMetadataWriteStore for OracleDerivedMetadataStore {
         &self,
         attempt: WriteDerivationAttempt,
     ) -> StorageResult<DerivationWriteResult> {
+        self.write_attempt(AttemptInput::Standard(&attempt))
+            .map(|(result, _)| result.expect("standard derivation attempts are always executed"))
+    }
+}
+
+impl OracleDerivedMetadataStore {
+    fn write_attempt(
+        &self,
+        input: AttemptInput<'_>,
+    ) -> StorageResult<(Option<DerivationWriteResult>, PersistDossierOutcome)> {
         let mut tx = begin_storage_tx(&self.config)?;
 
         let result = (|| {
+            let attempt = match input.prepare(&mut OracleConsolidationQueries(&tx.conn))? {
+                Ok(attempt) => attempt,
+                Err(outcome) => {
+                    return Ok((None, outcome));
+                }
+            };
+
             // Serialize concurrent derivation attempts for the same artifact before
             // reading, retiring, or replacing its generation.
             if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
@@ -112,6 +135,7 @@ impl DerivedMetadataWriteStore for OracleDerivedMetadataStore {
                     continue;
                 }
                 if link.link_type == crate::storage::types::ArchiveLinkType::Supersedes
+                    && matches!(input, AttemptInput::Standard(_))
                     && !actually_superseded.contains(&target_object_id)
                 {
                     continue;
@@ -156,10 +180,13 @@ impl DerivedMetadataWriteStore for OracleDerivedMetadataStore {
                 super::job::recompute_artifact_enrichment_status(&tx.conn, artifact_id)?;
             }
 
-            Ok(DerivationWriteResult {
-                derivation_run_id: attempt.run.derivation_run_id.clone(),
-                derived_object_ids,
-            })
+            Ok((
+                Some(DerivationWriteResult {
+                    derivation_run_id: attempt.run.derivation_run_id.clone(),
+                    derived_object_ids,
+                }),
+                PersistDossierOutcome::Written,
+            ))
         })();
 
         match result {
@@ -168,13 +195,9 @@ impl DerivedMetadataWriteStore for OracleDerivedMetadataStore {
                 Ok(result)
             }
             Err(error) => {
-                if let Err(rollback_err) = rollback_connection(
-                    &tx.conn,
-                    format!(
-                        "failed derivation attempt {}",
-                        attempt.run.derivation_run_id
-                    ),
-                ) {
+                if let Err(rollback_err) =
+                    rollback_connection(&tx.conn, "failed derivation attempt")
+                {
                     log::error!("{rollback_err:#}");
                 }
                 Err(error)
@@ -331,5 +354,158 @@ impl EnrichmentStateStore for OracleDerivedMetadataStore {
             )?);
         }
         Ok(decisions)
+    }
+}
+
+impl ConsolidationStore for OracleDerivedMetadataStore {
+    fn discover_consolidation(
+        &self,
+        after: Option<&str>,
+        min_memories: usize,
+        max_memories: usize,
+        limit: usize,
+    ) -> StorageResult<ConsolidationPage> {
+        let connection = crate::db::connect(&self.config)?;
+        discover(
+            &mut OracleConsolidationQueries(&connection),
+            after,
+            min_memories,
+            max_memories,
+            limit,
+        )
+    }
+
+    fn load_consolidation_material(
+        &self,
+        entity_id: &str,
+        max_memories: usize,
+    ) -> StorageResult<Option<ConsolidationMaterial>> {
+        let connection = crate::db::connect(&self.config)?;
+        load_material(
+            &mut OracleConsolidationQueries(&connection),
+            entity_id,
+            max_memories,
+        )
+    }
+
+    fn entities_for_consolidation_source(
+        &self,
+        source: ConsolidationSource<'_>,
+    ) -> StorageResult<Vec<String>> {
+        let connection = crate::db::connect(&self.config)?;
+        source_entities(&mut OracleConsolidationQueries(&connection), source)
+    }
+
+    fn schedule_consolidation(
+        &self,
+        payload: &EntityConsolidatePayload,
+        min_memories: usize,
+        max_memories: usize,
+        force: bool,
+    ) -> StorageResult<bool> {
+        super::tx::in_transaction(&self.config, "enqueue consolidation", |conn| {
+            let job = enqueue(
+                &mut OracleConsolidationQueries(conn),
+                payload,
+                min_memories,
+                max_memories,
+                force,
+            )?;
+            let Some(job) = job else {
+                return Ok(false);
+            };
+            super::job::insert_job(conn, &job)?;
+
+            Ok(true)
+        })
+    }
+
+    fn persist_dossier(
+        &self,
+        write: &ConsolidationWrite<'_>,
+    ) -> StorageResult<PersistDossierOutcome> {
+        self.write_attempt(AttemptInput::Dossier(write))
+            .map(|(_, outcome)| outcome)
+    }
+}
+
+struct OracleConsolidationQueries<'a>(&'a oracledb::Connection);
+
+impl ConsolidationQueries for OracleConsolidationQueries<'_> {
+    fn query<const N: usize>(
+        &mut self,
+        sql: &str,
+        value: &str,
+    ) -> StorageResult<Vec<[Option<String>; N]>> {
+        let sql = sql
+            .replace("@id", ":id")
+            .replace(
+                "@fingerprint",
+                "JSON_VALUE(d.object_json, '$.consolidation_fingerprint' RETURNING VARCHAR2(64))",
+            )
+            .replace("@time", "")
+            .replace("@now", "SYSTIMESTAMP")
+            .replace(
+                "@text_m_from",
+                "TO_CHAR(SYS_EXTRACT_UTC(m.valid_from), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+            )
+            .replace(
+                "@text_m_to",
+                "TO_CHAR(SYS_EXTRACT_UTC(m.valid_to), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+            )
+            .replace(
+                "@text_l_from",
+                "TO_CHAR(SYS_EXTRACT_UTC(l.valid_from), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+            )
+            .replace(
+                "@text_l_to",
+                "TO_CHAR(SYS_EXTRACT_UTC(l.valid_to), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+            );
+        let statement = super::read_statement(self.0, &sql)
+            .map_err(|source| storage_error("prepare consolidation query", source))?;
+        let rows = statement
+            .query(&[&value])
+            .map_err(|source| storage_error("query material", source))?;
+        rows.map(|row| {
+            let row = row.map_err(|source| storage_error("read query row", source))?;
+            let mut values = std::array::from_fn(|_| None);
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = row
+                    .get(index)
+                    .map_err(|source| storage_error("decode query row", source))?;
+            }
+            Ok(values)
+        })
+        .collect()
+    }
+
+    fn has_active_job(&mut self, entity_id: &str) -> StorageResult<bool> {
+        let rows = self.query::<1>(
+            "SELECT job_id FROM oa_enrichment_job WHERE
+                CASE WHEN job_type = 'entity_consolidate' AND job_status IN ('pending', 'running', 'retryable')
+                     THEN JSON_VALUE(payload_json, '$.entity_id' RETURNING VARCHAR2(128 CHAR)) END = @id",
+            entity_id,
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    fn lock_entity(&mut self, entity_id: &str) -> StorageResult<bool> {
+        Ok(!self.query::<1>(&format!(
+            "SELECT derived_object_id FROM oa_derived_object WHERE derived_object_id = @id AND {CANONICAL_ENTITY} FOR UPDATE"
+        ), entity_id)?.is_empty())
+    }
+
+    fn retire_dossier(&mut self, dossier_id: &str) -> StorageResult<()> {
+        let object_sql = RETIRE_DOSSIER.replace("@id", ":id");
+        self.0
+            .execute_named(&object_sql, &[("id", &dossier_id)])
+            .map_err(|source| storage_error("retire dossier", source))?;
+        let sql = RETIRE_DOSSIER_EDGES
+            .replace("@id", ":id")
+            .replace("@now", "SYSTIMESTAMP");
+        self.0
+            .execute_named(&sql, &[("id", &dossier_id)])
+            .map(|_| ())
+            .map_err(|source| storage_error("retire dossier edges", source))
     }
 }

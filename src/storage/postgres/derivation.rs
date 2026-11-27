@@ -167,7 +167,12 @@ pub fn supersede_active_inferred_derived_objects(
         .execute(
             "DELETE FROM oa_object_support \
              WHERE artifact_id = $1 \
-               AND origin_kind = 'inferred'",
+               AND origin_kind = 'inferred'
+               AND NOT EXISTS (
+                   SELECT 1 FROM oa_derivation_run r
+                   WHERE r.derivation_run_id = oa_object_support.derivation_run_id
+                     AND r.run_type = 'entity_consolidation'
+               )",
             &[&artifact_id],
         )
         .map_err(|source| pg_error(connection_string, source))?;
@@ -210,7 +215,8 @@ pub fn supersede_derived_object_by_id(
              WHERE derived_object_id = $1 \
                AND object_status = 'active' \
                AND origin_kind = 'inferred' \
-               AND derived_object_type <> 'entity'",
+               AND derived_object_type <> 'entity' \
+               AND NOT (derived_object_type = 'summary' AND scope_type = 'global')",
             &[&derived_object_id],
         )
         .map_err(|source| pg_error(connection_string, source))?;

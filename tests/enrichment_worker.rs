@@ -155,6 +155,7 @@ fn test_worker_fails_job_when_factory_rejects_claimed_tier() {
             processor_factory: Arc::new(RejectAllFactory),
         },
         EnrichmentPipelineResources {
+            consolidation_store: None,
             job_store: job_store_trait,
             read_store: read_store_trait,
             state_store: state_store_trait,
@@ -198,6 +199,7 @@ fn test_worker_reschedules_quota_failures_without_consuming_attempts() {
             processor_factory: Arc::new(RetryableProcessorFactory),
         },
         EnrichmentPipelineResources {
+            consolidation_store: None,
             job_store: job_store_trait,
             read_store: read_store_trait,
             state_store: state_store_trait,
@@ -391,6 +393,7 @@ fn test_entity_only_reconciliation_runs_processor() {
             }),
         },
         EnrichmentPipelineResources {
+            consolidation_store: None,
             job_store: job_store.clone(),
             read_store,
             state_store: state_store.clone(),
@@ -420,32 +423,34 @@ fn test_entity_only_reconciliation_runs_processor() {
     assert_eq!(saved[0].target_key, "enceladus");
     assert_eq!(
         saved[0].decision_kind,
-        ReconciliationDecisionKind::AttachToExisting
+        ReconciliationDecisionKind::CreateNew
     );
+    assert_eq!(saved[0].matched_object_id, None);
     let attempts = derived_store.attempts.lock().unwrap();
     assert_eq!(attempts.len(), 1);
-    // Attached canonical entity reuses existing ID "entity-1" instead of
-    // duplicating an entity row; Summary + support + About link are emitted.
-    assert_eq!(attempts[0].objects.len(), 1);
+    assert_eq!(attempts[0].objects.len(), 2);
     let summary = &attempts[0].objects[0].object;
+    let entity = &attempts[0].objects[1].object;
     assert_eq!(
         summary.payload.derived_object_type(),
-        open_archive::storage::types::DerivedObjectType::Summary
+        open_archive::storage::DerivedObjectType::Summary
+    );
+    assert_eq!(
+        entity.payload.derived_object_type(),
+        open_archive::storage::DerivedObjectType::Entity
     );
     assert!(attempts[0]
         .supports
         .iter()
-        .any(|s| s.derived_object_id == "entity-1" && s.artifact_id == "artifact-1"));
+        .any(|s| s.derived_object_id == entity.derived_object_id && s.artifact_id == "artifact-1"));
     assert_eq!(attempts[0].archive_links.len(), 1);
+    let link = &attempts[0].archive_links[0];
+    assert_eq!(link.source_object_id, summary.derived_object_id);
     assert_eq!(
-        attempts[0].archive_links[0].source_object_id,
-        summary.derived_object_id
-    );
-    assert_eq!(
-        attempts[0].archive_links[0].link_type,
+        link.link_type,
         open_archive::storage::ArchiveLinkType::About
     );
-    assert_eq!(attempts[0].archive_links[0].target_object_id, "entity-1");
+    assert_eq!(link.target_object_id, entity.derived_object_id);
     assert_eq!(
         attempts[0].archive_links[0].contributed_by.as_deref(),
         Some("artifact_reconciliation")

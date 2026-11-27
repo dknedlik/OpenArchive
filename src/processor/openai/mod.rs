@@ -68,6 +68,19 @@ impl ArtifactProcessorFactory for OpenAiProcessorFactory {
         }))
     }
 
+    fn build_consolidation_processor(
+        &self,
+        _tier: EnrichmentTier,
+    ) -> Result<Box<dyn super::ConsolidationProcessor>, ProcessorError> {
+        Ok(Box::new(
+            super::consolidation::HostedConsolidationProcessor {
+                client: self.client.clone(),
+                model: self.fast_model.clone(),
+                repair_max_output_tokens: self.repair_max_output_tokens,
+            },
+        ))
+    }
+
     fn build_reconciliation_processor(
         &self,
         _tier: EnrichmentTier,

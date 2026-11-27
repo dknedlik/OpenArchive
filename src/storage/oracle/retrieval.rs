@@ -563,6 +563,7 @@ fn graph_neighbor(row: &Row) -> StorageResult<GraphRelatedEntry> {
         valid_from: None,
         valid_to: None,
         invalidated_at: None,
+        canonical_living_dossier: false,
     })
 }
 
@@ -787,11 +788,19 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
         let sql = format!(
             "SELECT {NEIGHBOR}, l.archive_link_id,
                     CASE WHEN l.source_object_id = :object_id THEN 'outgoing' ELSE 'incoming' END,
-                    l.link_type, l.predicate, l.confidence_score, l.rationale, {}, {}, {}
+                    l.link_type, l.predicate, l.confidence_score, l.rationale, {}, {}, {},
+                    CASE WHEN l.target_object_id = :object_id AND l.link_type = 'about'
+                        AND l.predicate = 'living_dossier' AND l.invalidated_at IS NULL
+                        AND d.object_status = 'active' AND d.derived_object_type = 'summary'
+                        AND d.scope_type = 'global' AND d.origin_kind = 'inferred'
+                       AND d.artifact_id IS NULL AND d.scope_id = l.target_object_id
+                        AND d.candidate_key = 'dossier:' || l.target_object_id
+                       THEN 1 ELSE 0 END AS canonical_living_dossier
              FROM oa_archive_link l
              JOIN oa_derived_object d ON d.derived_object_id = {EDGE_NEIGHBOR}
              WHERE {INCIDENT_EDGE} {active_filter}
-             ORDER BY l.created_at DESC, l.archive_link_id
+             ORDER BY canonical_living_dossier DESC,
+                      l.created_at DESC, l.archive_link_id
              FETCH FIRST :row_limit ROWS ONLY",
             utc("l.valid_from"),
             utc("l.valid_to"),
@@ -823,6 +832,7 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
                 neighbor.valid_from = get(row, 12)?;
                 neighbor.valid_to = get(row, 13)?;
                 neighbor.invalidated_at = get(row, 14)?;
+                neighbor.canonical_living_dossier = get::<i32>(row, 15)? == 1;
                 Ok(neighbor)
             },
         )?;

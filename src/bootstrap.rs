@@ -45,6 +45,7 @@ pub struct ServiceBundle {
     pub read_store: Arc<dyn ArtifactReadStore>,
     pub enrichment_store: Arc<dyn EnrichmentJobLifecycleStore>,
     pub state_store: Arc<dyn EnrichmentStateStore>,
+    pub consolidation_store: Arc<dyn crate::storage::ConsolidationStore>,
     pub derived_store: Arc<dyn crate::storage::DerivedMetadataWriteStore>,
     pub cross_artifact_store: Option<Arc<dyn crate::storage::CrossArtifactReadStore + Send + Sync>>,
     pub lookup_store: Option<Arc<dyn crate::storage::DerivedObjectLookupStore + Send + Sync>>,
@@ -147,6 +148,22 @@ fn parse_vector_dimensions(type_name: &str) -> Option<usize> {
         .strip_suffix(suffix)?
         .parse::<usize>()
         .ok()
+}
+
+pub fn build_consolidation_store(
+    config: &RelationalStoreConfig,
+) -> Arc<dyn crate::storage::ConsolidationStore> {
+    match config {
+        RelationalStoreConfig::Sqlite(config) => {
+            Arc::new(SqliteDerivedMetadataStore::new(config.clone()))
+        }
+        RelationalStoreConfig::Postgres(config) => {
+            Arc::new(PostgresDerivedMetadataStore::new(config.clone()))
+        }
+        RelationalStoreConfig::Oracle(config) => {
+            Arc::new(OracleDerivedMetadataStore::new(config.clone()))
+        }
+    }
 }
 
 pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
@@ -255,12 +272,14 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 writeback_store: Some(writeback_store.clone()),
                 writeback_options,
             }));
+            let metadata_store = Arc::new(PostgresDerivedMetadataStore::new(pg_config.clone()));
             Ok(ServiceBundle {
                 app,
                 read_store,
                 enrichment_store: Arc::new(PostgresEnrichmentJobStore::new(pg_config.clone())),
-                state_store: Arc::new(PostgresDerivedMetadataStore::new(pg_config.clone())),
-                derived_store: Arc::new(PostgresDerivedMetadataStore::new(pg_config.clone())),
+                state_store: metadata_store.clone(),
+                consolidation_store: metadata_store.clone(),
+                derived_store: metadata_store,
                 cross_artifact_store: Some(cross_artifact_store),
                 lookup_store: Some(lookup_store),
                 writeback_store: Some(writeback_store),
@@ -355,12 +374,14 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 writeback_options,
             }));
 
+            let metadata_store = Arc::new(SqliteDerivedMetadataStore::new(sqlite_config.clone()));
             Ok(ServiceBundle {
                 app,
                 read_store,
                 enrichment_store: Arc::new(SqliteEnrichmentJobStore::new(sqlite_config.clone())),
-                state_store: Arc::new(SqliteDerivedMetadataStore::new(sqlite_config.clone())),
-                derived_store: Arc::new(SqliteDerivedMetadataStore::new(sqlite_config.clone())),
+                state_store: metadata_store.clone(),
+                consolidation_store: metadata_store.clone(),
+                derived_store: metadata_store,
                 cross_artifact_store: Some(cross_artifact_store),
                 lookup_store: Some(lookup_store),
                 writeback_store: Some(writeback_store),
@@ -438,6 +459,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 read_store,
                 enrichment_store,
                 state_store: metadata_store.clone(),
+                consolidation_store: metadata_store.clone(),
                 derived_store: metadata_store,
                 cross_artifact_store: Some(cross_artifact_store),
                 lookup_store: Some(retrieval),

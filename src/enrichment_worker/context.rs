@@ -1,13 +1,18 @@
-use crate::config::ExtractionChunkingConfig;
+use crate::config::{ConsolidationConfig, ExtractionChunkingConfig};
 use crate::embedding::EmbeddingProvider;
 use crate::processor::ArtifactProcessorFactory;
 use crate::shutdown::ShutdownToken;
 use crate::storage::{
-    ArtifactReadStore, CrossArtifactReadStore, DerivedMetadataWriteStore,
+    ArtifactReadStore, ConsolidationStore, CrossArtifactReadStore, DerivedMetadataWriteStore,
     DerivedObjectEmbeddingStore, DerivedObjectLookupStore, EnrichmentJobLifecycleStore,
     EnrichmentStateStore, WritebackStore,
 };
 use std::sync::Arc;
+
+pub(super) struct ConsolidationResources {
+    pub(super) store: Arc<dyn ConsolidationStore>,
+    pub(super) config: ConsolidationConfig,
+}
 
 /// Borrowed view of all store/service/factory dependencies used by worker functions.
 pub(super) struct WorkerContext<'a> {
@@ -20,6 +25,7 @@ pub(super) struct WorkerContext<'a> {
     pub(super) writeback_store: Option<&'a dyn WritebackStore>,
     pub(super) embedding_store: Option<&'a dyn DerivedObjectEmbeddingStore>,
     pub(super) embedding_provider: Option<&'a dyn EmbeddingProvider>,
+    pub(super) consolidation: Option<&'a ConsolidationResources>,
     pub(super) processor_factory: &'a dyn ArtifactProcessorFactory,
 }
 
@@ -39,6 +45,7 @@ pub(super) struct WorkerResources {
     pub(super) writeback_store: Option<Arc<dyn WritebackStore>>,
     pub(super) embedding_store: Option<Arc<dyn DerivedObjectEmbeddingStore>>,
     pub(super) embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
+    pub(super) consolidation: Option<Arc<ConsolidationResources>>,
     pub(super) processor_factory: Arc<dyn ArtifactProcessorFactory>,
 }
 
@@ -55,6 +62,7 @@ impl WorkerResources {
             embedding_store: self.embedding_store.as_deref(),
             embedding_provider: self.embedding_provider.as_deref(),
             processor_factory: self.processor_factory.as_ref(),
+            consolidation: self.consolidation.as_deref(),
         }
     }
 }
@@ -70,6 +78,7 @@ pub struct EnrichmentPipelineResources {
     pub read_store: Arc<dyn ArtifactReadStore>,
     pub state_store: Arc<dyn EnrichmentStateStore>,
     pub derived_store: Arc<dyn DerivedMetadataWriteStore>,
+    pub consolidation_store: Option<Arc<dyn ConsolidationStore>>,
     pub cross_artifact_store: Option<Arc<dyn CrossArtifactReadStore + Send + Sync>>,
     pub lookup_store: Option<Arc<dyn DerivedObjectLookupStore>>,
     pub writeback_store: Option<Arc<dyn WritebackStore>>,

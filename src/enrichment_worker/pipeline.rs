@@ -1,4 +1,4 @@
-use super::context::{ExtractionPolicy, WorkerContext, WorkerResources};
+use super::context::{ConsolidationResources, ExtractionPolicy, WorkerContext, WorkerResources};
 use super::embedding::embedding_worker_loop;
 use super::jobs::process_claimed_jobs;
 use crate::config::{EnrichmentPipelineConfig, ExtractionChunkingConfig, InferenceExecutionMode};
@@ -33,13 +33,20 @@ pub fn start_enrichment_pipeline(
         writeback_store,
         embedding_store,
         embedding_provider,
+        consolidation_store,
     } = resources;
     if execution_mode == InferenceExecutionMode::Batch {
-        validate_batch_execution_support(processor_factory.as_ref())?;
+        validate_batch_execution_support(&config.batch, processor_factory.as_ref())?;
     }
     let pid = std::process::id();
     let chunking = Arc::new(config.chunking.clone());
     let poll_interval = config.poll_interval;
+    let consolidation = consolidation_store.map(|store| {
+        Arc::new(ConsolidationResources {
+            store,
+            config: config.consolidation.clone(),
+        })
+    });
     let direct_resources = Arc::new(WorkerResources {
         job_store: Arc::clone(&job_store),
         read_store: Arc::clone(&read_store),
@@ -51,6 +58,7 @@ pub fn start_enrichment_pipeline(
         embedding_store: embedding_store.clone(),
         embedding_provider: embedding_provider.clone(),
         processor_factory: Arc::clone(&processor_factory),
+        consolidation: consolidation.clone(),
     });
     let mut handles = Vec::new();
 
@@ -70,6 +78,7 @@ pub fn start_enrichment_pipeline(
                 embedding_store: embedding_store.clone(),
                 embedding_provider: embedding_provider.clone(),
                 processor_factory: Arc::clone(&processor_factory),
+                consolidation: consolidation.clone(),
                 chunking: Some(Arc::clone(&chunking)),
                 poll_interval,
                 shutdown: shutdown.clone(),
@@ -87,6 +96,7 @@ pub fn start_enrichment_pipeline(
                 embedding_store: embedding_store.clone(),
                 embedding_provider: embedding_provider.clone(),
                 processor_factory: Arc::clone(&processor_factory),
+                consolidation: consolidation.clone(),
                 chunking: Some(Arc::clone(&chunking)),
                 poll_interval,
                 shutdown: shutdown.clone(),
@@ -146,6 +156,32 @@ pub fn start_enrichment_pipeline(
         })?);
     }
 
+    if let Some(resources) = consolidation {
+        handles.extend(spawn_direct_stage_workers(DirectStageWorkerConfig {
+            pid,
+            stage_name: "entity_consolidate",
+            job_type: JobType::EntityConsolidate,
+            execution_mode: InferenceExecutionMode::Direct,
+            worker_count: 1,
+            resources: Arc::clone(&direct_resources),
+            chunking: Arc::clone(&chunking),
+            poll_interval,
+            shutdown: shutdown.clone(),
+        })?);
+        if config.consolidation.enabled {
+            let shutdown = shutdown.clone();
+            handles.push(
+                thread::Builder::new()
+                    .name("consolidation-sweep".into())
+                    .spawn(move || super::consolidate::sweep(&resources, &shutdown))
+                    .map_err(|source| WorkerError::SpawnThread {
+                        worker_kind: "consolidation sweep".into(),
+                        source: Box::new(source),
+                    })?,
+            );
+        }
+    }
+
     if embedding_workers > 0 {
         if let (Some(embedding_store), Some(embedding_provider)) =
             (embedding_store, embedding_provider)
@@ -179,19 +215,22 @@ pub fn start_enrichment_pipeline(
 }
 
 fn validate_batch_execution_support(
+    config: &crate::config::BatchPipelineModeConfig,
     processor_factory: &dyn ArtifactProcessorFactory,
 ) -> WorkerResult<()> {
-    if processor_factory
-        .build_batch_processor(EnrichmentTier::Default)?
-        .is_none()
+    if config.extract_workers > 0
+        && processor_factory
+            .build_batch_processor(EnrichmentTier::Default)?
+            .is_none()
     {
         return Err(WorkerError::MissingBatchProcessor {
             stage: "extraction",
         });
     }
-    if processor_factory
-        .build_reconciliation_batch_processor(EnrichmentTier::Default)?
-        .is_none()
+    if config.reconcile_workers > 0
+        && processor_factory
+            .build_reconciliation_batch_processor(EnrichmentTier::Default)?
+            .is_none()
     {
         return Err(WorkerError::MissingBatchProcessor {
             stage: "reconciliation",
@@ -213,6 +252,7 @@ struct BatchWorkerConfig {
     embedding_store: Option<Arc<dyn DerivedObjectEmbeddingStore>>,
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     processor_factory: Arc<dyn ArtifactProcessorFactory>,
+    consolidation: Option<Arc<ConsolidationResources>>,
     chunking: Option<Arc<ExtractionChunkingConfig>>,
     poll_interval: Duration,
     shutdown: ShutdownToken,
@@ -234,6 +274,7 @@ fn spawn_reconcile_batch_workers(
         embedding_store,
         embedding_provider,
         processor_factory,
+        consolidation,
         chunking,
         poll_interval,
         shutdown,
@@ -250,6 +291,7 @@ fn spawn_reconcile_batch_workers(
         embedding_store,
         embedding_provider,
         processor_factory,
+        consolidation,
     });
     spawn_direct_stage_workers(DirectStageWorkerConfig {
         pid,
@@ -280,6 +322,7 @@ fn spawn_extract_batch_workers(
         embedding_store: _,
         embedding_provider: _,
         processor_factory,
+        consolidation,
         chunking,
         poll_interval,
         shutdown,
@@ -296,6 +339,7 @@ fn spawn_extract_batch_workers(
         embedding_store: None,
         embedding_provider: None,
         processor_factory,
+        consolidation,
     });
     spawn_direct_stage_workers(DirectStageWorkerConfig {
         pid,
@@ -397,15 +441,23 @@ fn direct_stage_worker_loop(
                         worker_id, err
                     );
                 }
+                continue;
             }
-            Ok(_) => thread::sleep(poll_interval),
+            Ok(_) => {}
             Err(err) => {
                 error!(
                     "Direct stage worker {} failed to claim job: {}",
                     worker_id, err
                 );
-                thread::sleep(poll_interval);
             }
+        }
+        let started = std::time::Instant::now();
+        while !shutdown.is_shutdown() {
+            let remaining = poll_interval.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(250)));
         }
     }
 }

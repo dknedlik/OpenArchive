@@ -6,6 +6,9 @@ const MAX_RATE_LIMIT_BACKOFF_SECONDS: i64 = 1800;
 
 #[derive(Debug, Error)]
 pub enum ProcessorError {
+    #[error("the processor factory does not provide a consolidation processor")]
+    ConsolidationUnavailable,
+
     #[error("unsupported enrichment tier {tier}")]
     UnsupportedTier { tier: String },
 

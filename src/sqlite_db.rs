@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::config::SqliteConfig;
 use crate::error::{DbError, DbResult};
@@ -34,5 +34,21 @@ pub fn connect(config: &SqliteConfig) -> DbResult<Connection> {
             source: Box::new(source),
         })?;
 
+    Ok(connection)
+}
+
+pub fn connect_read_only(config: &SqliteConfig) -> DbResult<Connection> {
+    let connect_error = |source| DbError::ConnectSqlite {
+        path: config.path.display().to_string(),
+        source: Box::new(source),
+    };
+    let connection = Connection::open_with_flags(
+        &config.path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(connect_error)?;
+    connection
+        .busy_timeout(config.busy_timeout)
+        .map_err(connect_error)?;
     Ok(connection)
 }

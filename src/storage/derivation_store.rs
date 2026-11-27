@@ -22,12 +22,12 @@ pub trait DerivationStore {
     ) -> StorageResult<()>;
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WriteDerivedObject {
     pub object: NewDerivedObject,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WriteDerivationAttempt {
     pub run: NewDerivationRun,
     pub objects: Vec<WriteDerivedObject>,

@@ -56,6 +56,8 @@ enum Command {
     Serve,
     /// Drain job queue and exit when empty
     Enrich(EnrichArgs),
+    /// Refresh current-state dossiers for canonical entities
+    Consolidate(cli::consolidate::ConsolidateArgs),
     /// Run MCP stdio server
     Mcp,
     /// Print MCP server configuration for manual client setup
@@ -98,6 +100,7 @@ fn main() -> Result<(), anyhow::Error> {
         Command::Doctor => cli::doctor::doctor_command(),
         Command::Serve => serve(),
         Command::Enrich(args) => enrich_command(args),
+        Command::Consolidate(args) => cli::consolidate::consolidate_command(args),
         Command::Mcp => mcp_command(),
         Command::McpConfig => mcp_config_command(),
     }
@@ -199,6 +202,7 @@ fn serve() -> Result<(), anyhow::Error> {
                         &pipeline_config,
                         inference_mode,
                         open_archive::enrichment_worker::EnrichmentPipelineResources {
+                            consolidation_store: Some(services.consolidation_store.clone()),
                             job_store: Arc::clone(&services.enrichment_store),
                             read_store: Arc::clone(&services.read_store),
                             state_store: Arc::clone(&services.state_store),
@@ -226,6 +230,7 @@ fn serve() -> Result<(), anyhow::Error> {
                         &pipeline_config,
                         inference_mode,
                         open_archive::enrichment_worker::EnrichmentPipelineResources {
+                            consolidation_store: Some(services.consolidation_store.clone()),
                             job_store: Arc::clone(&services.enrichment_store),
                             read_store: Arc::clone(&services.read_store),
                             state_store: Arc::clone(&services.state_store),
@@ -399,6 +404,7 @@ fn enrich_command(args: EnrichArgs) -> Result<(), anyhow::Error> {
         &pipeline_config,
         inference_mode,
         open_archive::enrichment_worker::EnrichmentPipelineResources {
+            consolidation_store: Some(services.consolidation_store.clone()),
             job_store: Arc::clone(&services.enrichment_store),
             read_store: Arc::clone(&services.read_store),
             state_store: Arc::clone(&services.state_store),

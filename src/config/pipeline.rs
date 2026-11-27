@@ -2,7 +2,7 @@ use crate::error::{ConfigError, ConfigResult};
 use std::env;
 use std::time::Duration;
 
-use super::env::{optional_duration_env_ms, optional_usize_env, positive_usize_env};
+use super::env::{bool_env, optional_duration_env_ms, optional_usize_env, positive_usize_env};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InferenceExecutionMode {
@@ -55,11 +55,48 @@ pub struct ExtractionChunkingConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsolidationConfig {
+    pub enabled: bool,
+    pub min_memories: usize,
+    pub max_memories_per_entity: usize,
+    pub sweep_interval_secs: u64,
+}
+
+impl Default for ConsolidationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_memories: 3,
+            max_memories_per_entity: 25,
+            sweep_interval_secs: 300,
+        }
+    }
+}
+
+impl ConsolidationConfig {
+    pub fn from_env() -> ConfigResult<Self> {
+        let defaults = Self::default();
+        Ok(Self {
+            enabled: bool_env("OA_CONSOLIDATION_ENABLED")?.unwrap_or(defaults.enabled),
+            min_memories: positive_usize_env("OA_CONSOLIDATION_MIN_MEMORIES")?
+                .unwrap_or(defaults.min_memories),
+            max_memories_per_entity: positive_usize_env(
+                "OA_CONSOLIDATION_MAX_MEMORIES_PER_ENTITY",
+            )?
+            .unwrap_or(defaults.max_memories_per_entity),
+            sweep_interval_secs: positive_usize_env("OA_CONSOLIDATION_SWEEP_INTERVAL_SECS")?
+                .map_or(defaults.sweep_interval_secs, |secs| secs as u64),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrichmentPipelineConfig {
     pub poll_interval: Duration,
     pub direct: DirectPipelineModeConfig,
     pub batch: BatchPipelineModeConfig,
     pub chunking: ExtractionChunkingConfig,
+    pub consolidation: ConsolidationConfig,
 }
 
 impl EnrichmentPipelineConfig {
@@ -102,6 +139,7 @@ impl EnrichmentPipelineConfig {
                 },
                 embedding_workers: batch_embedding_workers,
             },
+            consolidation: ConsolidationConfig::from_env()?,
             chunking: ExtractionChunkingConfig {
                 max_segments_per_chunk: positive_usize_env("OA_EXTRACT_CHUNK_SEGMENTS")?
                     .unwrap_or(20),

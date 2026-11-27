@@ -129,7 +129,24 @@ pub(in crate::mcp::tools) fn handle_get_entity_context(
                     truncate_body_excerpt(body, MAX_RELATED_BODY_EXCERPT_CHARS)
                 }
             }
-            tool_success(serde_json::to_value(response).expect("entity context serializable"))
+            if let Some(body) = response
+                .living_dossier
+                .as_mut()
+                .and_then(|dossier| dossier.body_text.as_mut())
+            {
+                truncate_body_excerpt(body, MAX_RELATED_BODY_EXCERPT_CHARS);
+            }
+            let heading = response.living_dossier.as_ref().map(|dossier| {
+                let title = dossier.title.as_deref().unwrap_or("Current summary");
+                let body = dossier.body_text.as_deref().unwrap_or_default();
+                format!("Living dossier — {title}\n{body}")
+            });
+            let mut result =
+                tool_success(serde_json::to_value(response).expect("entity context serializable"));
+            if let (Some(heading), Some(text)) = (heading, result["content"][0]["text"].as_str()) {
+                result["content"][0]["text"] = format!("{heading}\n\n{text}").into();
+            }
+            result
         }
         Err(e) => tool_error("internal_error", &e.to_string()),
     }

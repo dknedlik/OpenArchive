@@ -35,8 +35,8 @@ pub use object_store::{
     LocalFsObjectStoreConfig, ObjectStoreConfig, S3CompatibleObjectStoreConfig, S3UrlStyle,
 };
 pub use pipeline::{
-    BatchPipelineModeConfig, DirectPipelineModeConfig, EnrichmentPipelineConfig,
-    ExtractionChunkingConfig, InferenceExecutionMode, StageConfig,
+    BatchPipelineModeConfig, ConsolidationConfig, DirectPipelineModeConfig,
+    EnrichmentPipelineConfig, ExtractionChunkingConfig, InferenceExecutionMode, StageConfig,
 };
 pub use relational::{
     ConnectionPoolConfig, OracleConfig, PostgresConfig, RelationalStoreConfig, SqliteConfig,

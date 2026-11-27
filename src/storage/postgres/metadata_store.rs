@@ -1,3 +1,9 @@
+use crate::storage::consolidation_store::{
+    discover, enqueue, load_material, source_entities, storage_error, AttemptInput,
+    ConsolidationMaterial, ConsolidationPage, ConsolidationQueries, ConsolidationSource,
+    ConsolidationStore, ConsolidationWrite, EntityConsolidatePayload, PersistDossierOutcome,
+    CANONICAL_ENTITY, RETIRE_DOSSIER, RETIRE_DOSSIER_EDGES,
+};
 use serde::de::DeserializeOwned;
 
 use crate::config::PostgresConfig;
@@ -157,10 +163,27 @@ impl DerivedMetadataWriteStore for PostgresDerivedMetadataStore {
         &self,
         attempt: WriteDerivationAttempt,
     ) -> StorageResult<DerivationWriteResult> {
+        self.write_attempt(AttemptInput::Standard(&attempt))
+            .map(|(result, _)| result.expect("standard derivation attempts are always executed"))
+    }
+}
+
+impl PostgresDerivedMetadataStore {
+    fn write_attempt(
+        &self,
+        input: AttemptInput<'_>,
+    ) -> StorageResult<(Option<DerivationWriteResult>, PersistDossierOutcome)> {
         let mut client = postgres_db::connect(&self.config)?;
         begin_transaction(&mut client, &self.config.connection_string)?;
 
         let result = (|| {
+            let attempt = match input.prepare(&mut PostgresConsolidationQueries(&mut client))? {
+                Ok(attempt) => attempt,
+                Err(outcome) => {
+                    return Ok((None, outcome));
+                }
+            };
+
             // Serialize concurrent derivation attempts for the same artifact before
             // reading, retiring, or replacing its generation.
             if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
@@ -269,6 +292,7 @@ impl DerivedMetadataWriteStore for PostgresDerivedMetadataStore {
                     continue;
                 }
                 if link.link_type == crate::storage::types::ArchiveLinkType::Supersedes
+                    && matches!(input, AttemptInput::Standard(_))
                     && !actually_superseded.contains(&target_object_id)
                 {
                     continue;
@@ -322,10 +346,13 @@ impl DerivedMetadataWriteStore for PostgresDerivedMetadataStore {
                 super::job::recompute_artifact_enrichment_status(&mut client, artifact_id)?;
             }
 
-            Ok(DerivationWriteResult {
-                derivation_run_id: attempt.run.derivation_run_id.clone(),
-                derived_object_ids,
-            })
+            Ok((
+                Some(DerivationWriteResult {
+                    derivation_run_id: attempt.run.derivation_run_id.clone(),
+                    derived_object_ids,
+                }),
+                PersistDossierOutcome::Written,
+            ))
         })();
 
         match result {
@@ -338,5 +365,162 @@ impl DerivedMetadataWriteStore for PostgresDerivedMetadataStore {
                 Err(error)
             }
         }
+    }
+}
+
+impl ConsolidationStore for PostgresDerivedMetadataStore {
+    fn discover_consolidation(
+        &self,
+        after: Option<&str>,
+        min_memories: usize,
+        max_memories: usize,
+        limit: usize,
+    ) -> StorageResult<ConsolidationPage> {
+        let mut connection = postgres_db::connect(&self.config)?;
+        discover(
+            &mut PostgresConsolidationQueries(&mut connection),
+            after,
+            min_memories,
+            max_memories,
+            limit,
+        )
+    }
+
+    fn load_consolidation_material(
+        &self,
+        entity_id: &str,
+        max_memories: usize,
+    ) -> StorageResult<Option<ConsolidationMaterial>> {
+        let mut connection = postgres_db::connect(&self.config)?;
+        load_material(
+            &mut PostgresConsolidationQueries(&mut connection),
+            entity_id,
+            max_memories,
+        )
+    }
+
+    fn entities_for_consolidation_source(
+        &self,
+        source: ConsolidationSource<'_>,
+    ) -> StorageResult<Vec<String>> {
+        let mut connection = postgres_db::connect(&self.config)?;
+        source_entities(&mut PostgresConsolidationQueries(&mut connection), source)
+    }
+
+    fn schedule_consolidation(
+        &self,
+        payload: &EntityConsolidatePayload,
+        min_memories: usize,
+        max_memories: usize,
+        force: bool,
+    ) -> StorageResult<bool> {
+        {
+            let mut connection = postgres_db::connect(&self.config)?;
+            let mut tx = connection
+                .transaction()
+                .map_err(|source| storage_error("begin enqueue transaction", source))?;
+            let job = enqueue(
+                &mut PostgresConsolidationQueries(&mut tx),
+                payload,
+                min_memories,
+                max_memories,
+                force,
+            )?;
+            let Some(job) = job else {
+                return Ok(false);
+            };
+            super::job::insert_job(&mut tx, &job)?;
+            tx.commit()
+                .map_err(|source| storage_error("commit enqueue transaction", source))?;
+            Ok(true)
+        }
+    }
+
+    fn persist_dossier(
+        &self,
+        write: &ConsolidationWrite<'_>,
+    ) -> StorageResult<PersistDossierOutcome> {
+        self.write_attempt(AttemptInput::Dossier(write))
+            .map(|(_, outcome)| outcome)
+    }
+}
+
+struct PostgresConsolidationQueries<'a, C>(&'a mut C);
+
+impl<C: postgres::GenericClient> ConsolidationQueries for PostgresConsolidationQueries<'_, C> {
+    fn query<const N: usize>(
+        &mut self,
+        sql: &str,
+        value: &str,
+    ) -> StorageResult<Vec<[Option<String>; N]>> {
+        let sql = sql
+            .replace("@id", "$1")
+            .replace(
+                "@fingerprint",
+                "(d.object_json ->> 'consolidation_fingerprint')",
+            )
+            .replace("@time", "")
+            .replace("@now", "CURRENT_TIMESTAMP")
+            .replace(
+                "@text_m_from",
+                "TO_CHAR(m.valid_from AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')",
+            )
+            .replace(
+                "@text_m_to",
+                "TO_CHAR(m.valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')",
+            )
+            .replace(
+                "@text_l_from",
+                "TO_CHAR(l.valid_from AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')",
+            )
+            .replace(
+                "@text_l_to",
+                "TO_CHAR(l.valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')",
+            );
+        let rows = self
+            .0
+            .query(&sql, &[&value])
+            .map_err(|source| storage_error("query material", source))?;
+        rows.into_iter()
+            .map(|row| {
+                let mut values = std::array::from_fn(|_| None);
+                for (index, value) in values.iter_mut().enumerate() {
+                    *value = row
+                        .try_get(index)
+                        .map_err(|source| storage_error("decode query row", source))?;
+                }
+                Ok(values)
+            })
+            .collect()
+    }
+
+    fn has_active_job(&mut self, entity_id: &str) -> StorageResult<bool> {
+        let rows = self.query::<1>(
+            "SELECT job_id FROM oa_enrichment_job WHERE job_type = 'entity_consolidate'
+             AND job_status IN ('pending', 'running', 'retryable')
+             AND payload_json ->> 'entity_id' = @id",
+            entity_id,
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    fn lock_entity(&mut self, entity_id: &str) -> StorageResult<bool> {
+        Ok(!self.query::<1>(&format!(
+            "SELECT derived_object_id FROM oa_derived_object WHERE derived_object_id = @id AND {CANONICAL_ENTITY} FOR UPDATE"
+        ), entity_id)?.is_empty())
+    }
+
+    fn retire_dossier(&mut self, dossier_id: &str) -> StorageResult<()> {
+        let object_sql = RETIRE_DOSSIER.replace("@id", "$1");
+        self.0
+            .execute(&object_sql, &[&dossier_id])
+            .map_err(|source| storage_error("retire dossier", source))?;
+        let sql = RETIRE_DOSSIER_EDGES
+            .replace("@id", "$1")
+            .replace("@now", "CURRENT_TIMESTAMP");
+        self.0
+            .execute(&sql, &[&dossier_id])
+            .map(|_| ())
+            .map_err(|source| storage_error("retire dossier edges", source))
     }
 }

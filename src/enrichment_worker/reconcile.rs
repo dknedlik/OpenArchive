@@ -1,3 +1,4 @@
+use super::consolidate::{enqueue_entities, touched_entities};
 use super::context::WorkerContext;
 use super::embedding::{build_embedding_job, RETRYABLE_INFERENCE_BACKOFF_SECONDS};
 use super::jobs::{
@@ -11,6 +12,7 @@ use crate::processor::{
     memory_candidate_key_from_fields, ArtifactProcessorOutput, EntityOutput, MemoryOutput,
     ReconciliationProcessorInput, SummaryOutput,
 };
+use crate::storage::consolidation_store::ConsolidationSource;
 use crate::storage::{
     ArchiveLinkType, ArtifactExtractionResult, ArtifactReconcilePayload, CandidateEntity,
     ClaimedJob, ClassificationTag, CrossArtifactReadStore, DerivationRunStatus, DerivationRunType,
@@ -35,7 +37,6 @@ pub(super) fn process_reconcile_job_batch(
     let job_store = ctx.job_store;
     let read_store = ctx.read_store;
     let state_store = ctx.state_store;
-    let derived_store = ctx.derived_store;
     let enqueue_embeddings = ctx.embedding_store.is_some() && ctx.embedding_provider.is_some();
     let mut batchable = Vec::new();
     let mut fallbacks = Vec::new();
@@ -178,7 +179,7 @@ pub(super) fn process_reconcile_job_batch(
                 &decisions,
                 enqueue_embeddings,
             );
-            if let Err(err) = derived_store.write_derivation_attempt(attempt) {
+            if let Err(err) = persist_reconciliation(ctx, attempt) {
                 let _ = fail_job(
                     job_store,
                     worker_id,
@@ -198,7 +199,7 @@ pub(super) fn process_reconcile_job_batch(
             .map(|(_, _, _, _, input)| input.clone())
             .collect();
         let results = batch_processor.process_batch(&inputs);
-        for ((claimed_job, loaded, extraction_result, deterministic_outputs, _), result) in
+        for ((claimed_job, loaded, extraction_result, deterministic_outputs, input), result) in
             batchable.into_iter().zip(results)
         {
             match result {
@@ -221,7 +222,7 @@ pub(super) fn process_reconcile_job_batch(
                         }]
                     } else {
                         let mut combined_outputs = deterministic_outputs;
-                        combined_outputs.extend(outputs);
+                        combined_outputs.extend(validate_model_matches(outputs, &input));
                         build_reconciliation_decisions(
                             &claimed_job,
                             &extraction_result,
@@ -245,7 +246,7 @@ pub(super) fn process_reconcile_job_batch(
                         &decisions,
                         enqueue_embeddings,
                     );
-                    if let Err(err) = derived_store.write_derivation_attempt(attempt) {
+                    if let Err(err) = persist_reconciliation(ctx, attempt) {
                         let _ = fail_job(
                             job_store,
                             worker_id,
@@ -280,7 +281,6 @@ pub(super) fn process_reconcile_job(
     let job_store = ctx.job_store;
     let read_store = ctx.read_store;
     let state_store = ctx.state_store;
-    let derived_store = ctx.derived_store;
     let processor_factory = ctx.processor_factory;
     let payload =
         ArtifactReconcilePayload::from_json(&claimed_job.payload_json).map_err(|err| {
@@ -396,7 +396,7 @@ pub(super) fn process_reconcile_job(
             let inferred_outputs = processor.reconcile(&ambiguous_input).map_err(|err| {
                 handle_processor_error(job_store, worker_id, &claimed_job.job_id, err)
             })?;
-            outputs.extend(inferred_outputs);
+            outputs.extend(validate_model_matches(inferred_outputs, &ambiguous_input));
         }
         build_reconciliation_decisions(claimed_job, &extraction_result, outputs)
     };
@@ -419,19 +419,56 @@ pub(super) fn process_reconcile_job(
         &decisions,
         enqueue_embedding_jobs,
     );
-    derived_store
-        .write_derivation_attempt(attempt)
-        .map_err(|err| {
-            fail_job(
-                job_store,
-                worker_id,
-                &claimed_job.job_id,
-                "Failed to persist derivation output",
-                err,
-            )
-        })?;
+    persist_reconciliation(ctx, attempt).map_err(|err| {
+        fail_job(
+            job_store,
+            worker_id,
+            &claimed_job.job_id,
+            "Failed to persist derivation output",
+            err,
+        )
+    })?;
 
     complete_job(job_store, worker_id, &claimed_job.job_id)?;
+    Ok(())
+}
+
+fn persist_reconciliation(
+    ctx: &WorkerContext<'_>,
+    attempt: WriteDerivationAttempt,
+) -> crate::error::StorageResult<()> {
+    let artifact_id = attempt.run.artifact_id.clone();
+    let consolidation = ctx
+        .consolidation
+        .filter(|resources| resources.config.enabled);
+    let mut entities = std::collections::BTreeSet::new();
+    if consolidation.is_some() {
+        if let Some(artifact_id) = artifact_id.as_deref() {
+            entities.extend(touched_entities(
+                ctx,
+                ConsolidationSource::Artifact(artifact_id),
+            ));
+        }
+        for link in &attempt.archive_links {
+            if matches!(
+                link.link_type,
+                ArchiveLinkType::Contradicts | ArchiveLinkType::Supersedes
+            ) {
+                entities.extend(touched_entities(
+                    ctx,
+                    ConsolidationSource::Object(&link.target_object_id),
+                ));
+            }
+        }
+    }
+    ctx.derived_store.write_derivation_attempt(attempt)?;
+    if let (Some(resources), Some(artifact_id)) = (consolidation, artifact_id) {
+        entities.extend(touched_entities(
+            ctx,
+            ConsolidationSource::Artifact(&artifact_id),
+        ));
+        enqueue_entities(resources, entities, "artifact_reconcile", None);
+    }
     Ok(())
 }
 
@@ -687,7 +724,11 @@ pub(super) fn process_object_reconcile_job(
                                     err,
                                 )
                             })?;
-                            if let Some(decision) = outputs.into_iter().next() {
+                            if let Some(decision) =
+                                validate_model_matches(outputs, &reconcile_input)
+                                    .into_iter()
+                                    .next()
+                            {
                                 if let (Some(link_type), Some(matched_id)) = (
                                     reconciliation_link_type(decision.decision_kind),
                                     decision.matched_object_id,
@@ -703,12 +744,17 @@ pub(super) fn process_object_reconcile_job(
         }
     }
 
+    let mut entities = std::collections::BTreeSet::new();
+    entities.extend(touched_entities(
+        ctx,
+        ConsolidationSource::Object(&target.derived_object_id),
+    ));
     if let Some((matched_object_id, link_type, rationale)) = matched_link {
         if matched_object_id != target.derived_object_id {
             let link = NewArchiveLink {
                 archive_link_id: new_id("alink"),
                 source_object_id: target.derived_object_id.clone(),
-                target_object_id: matched_object_id,
+                target_object_id: matched_object_id.clone(),
                 link_type,
                 predicate: Some(link_type.as_str().to_string()),
                 confidence_score: None,
@@ -726,9 +772,19 @@ pub(super) fn process_object_reconcile_job(
                     err,
                 )
             })?;
+            entities.extend(touched_entities(
+                ctx,
+                ConsolidationSource::Object(&matched_object_id),
+            ));
         }
     }
 
+    if let Some(resources) = ctx
+        .consolidation
+        .filter(|resources| resources.config.enabled)
+    {
+        enqueue_entities(resources, entities, "object_reconcile", None);
+    }
     complete_job(job_store, worker_id, &claimed_job.job_id)?;
     Ok(())
 }
@@ -898,7 +954,7 @@ pub struct ReconciliationPreparationReport {
     pub candidate_traces: Vec<ReconciliationCandidateTrace>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct AmbiguousReconcileMatch {
     object_id: String,
     artifact_id: String,
@@ -908,11 +964,43 @@ struct AmbiguousReconcileMatch {
     body_text: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct AmbiguousReconcileCase {
     target_kind: String,
     target_key: String,
     embedding_matches: Vec<AmbiguousReconcileMatch>,
+}
+
+fn validate_model_matches(
+    mut outputs: Vec<crate::processor::ReconciliationDecisionOutput>,
+    input: &ReconciliationProcessorInput,
+) -> Vec<crate::processor::ReconciliationDecisionOutput> {
+    let cases: Vec<AmbiguousReconcileCase> =
+        serde_json::from_str(&input.retrieval_results_json).unwrap_or_default();
+    for decision in &mut outputs {
+        if reconciliation_link_type(decision.decision_kind).is_none() {
+            decision.matched_object_id = None;
+        } else if !decision
+            .matched_object_id
+            .as_ref()
+            .is_some_and(|matched_id| {
+                cases.iter().any(|case| {
+                    case.target_kind == decision.target_kind
+                        && case.target_key == decision.target_key
+                        && case
+                            .embedding_matches
+                            .iter()
+                            .any(|candidate| &candidate.object_id == matched_id)
+                })
+            })
+        {
+            decision.decision_kind = ReconciliationDecisionKind::CreateNew;
+            decision.matched_object_id = None;
+            decision.rationale =
+                "The model did not identify a supplied match for this candidate.".into();
+        }
+    }
+    outputs
 }
 
 fn build_reconciliation_candidates(
@@ -1320,6 +1408,27 @@ fn entity_target_key(entity: &CandidateEntity) -> String {
     entity.entity_key.clone()
 }
 
+fn mention_words(text: &str) -> Vec<String> {
+    text.split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn mentions_entity(memory: &ExtractedMemory, entity_words: &[String]) -> bool {
+    !entity_words.is_empty()
+        && [
+            memory.title.as_deref().unwrap_or_default(),
+            &memory.body_text,
+        ]
+        .iter()
+        .any(|text| {
+            mention_words(text)
+                .windows(entity_words.len())
+                .any(|words| words == entity_words)
+        })
+}
+
 pub(super) fn build_derivation_attempt(
     claimed_job: &ClaimedJob,
     artifact_id: &str,
@@ -1364,6 +1473,7 @@ pub(super) fn build_derivation_attempt(
                 title: extraction_result.summary_title.clone(),
                 body_text: extraction_result.summary_body_text.clone(),
                 object_json: Some(SummaryObjectJson {
+                    dossier: None,
                     summary_kind: Some("artifact".to_string()),
                     summary_version: Some(extraction_result.pipeline_version.clone()),
                     classifications,
@@ -1513,6 +1623,37 @@ pub(super) fn build_derivation_attempt(
             origin_kind: OriginKind::Inferred,
         });
 
+        // Memory evidence must name the entity itself. Artifact co-occurrence alone
+        // says nothing about which of its memories concerns this entity.
+        let entity_words = mention_words(&entity.display_name);
+        for memory in &extraction_result.memories {
+            let Some(memory_id) = memory_object_ids.get(&memory_target_key(memory)) else {
+                continue;
+            };
+            if !mentions_entity(memory, &entity_words) {
+                continue;
+            }
+            let edge = (
+                memory_id.clone(),
+                resolved_entity_id.clone(),
+                ArchiveLinkType::About,
+            );
+            if seen_edges.insert(edge) {
+                archive_links.push(NewArchiveLink {
+                    archive_link_id: new_id("alink"),
+                    source_object_id: memory_id.clone(),
+                    target_object_id: resolved_entity_id.clone(),
+                    link_type: ArchiveLinkType::About,
+                    predicate: Some("entity_mention".into()),
+                    confidence_score: None,
+                    rationale: None,
+                    contributed_by: Some("artifact_reconciliation".into()),
+                    valid_from: None,
+                    valid_to: None,
+                });
+            }
+        }
+
         let about_edge = (
             summary_object_id.clone(),
             resolved_entity_id.clone(),
@@ -1656,5 +1797,62 @@ fn reconciliation_link_type(kind: ReconciliationDecisionKind) -> Option<ArchiveL
         ReconciliationDecisionKind::ContradictsExisting => Some(ArchiveLinkType::Contradicts),
         ReconciliationDecisionKind::CreateNew
         | ReconciliationDecisionKind::InsufficientEvidence => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processor::ReconciliationDecisionOutput;
+
+    #[test]
+    fn model_supersession_requires_a_match_for_the_same_candidate() {
+        let input = ReconciliationProcessorInput {
+            artifact_id: "artifact".into(),
+            source_type: SourceType::McpLive,
+            summary: SummaryOutput {
+                title: None,
+                body_text: String::new(),
+            },
+            memories: vec![],
+            entities: vec![],
+            relationships: vec![],
+            retrieval_results_json: serde_json::json!([{
+                "target_kind": "memory",
+                "target_key": "candidate",
+                "embedding_matches": [{
+                    "object_id": "existing-memory",
+                    "artifact_id": "other-artifact",
+                    "similarity_score": 0.8
+                }]
+            }])
+            .to_string(),
+        };
+        let output = |target: &str, matched: &str| ReconciliationDecisionOutput {
+            decision_kind: ReconciliationDecisionKind::SupersedeExisting,
+            target_kind: "memory".into(),
+            target_key: target.into(),
+            matched_object_id: Some(matched.into()),
+            rationale: "revised evidence".into(),
+        };
+        let outputs = validate_model_matches(
+            vec![
+                output("candidate", "existing-memory"),
+                output("other-candidate", "existing-memory"),
+                output("candidate", "dossier-id"),
+            ],
+            &input,
+        );
+        assert_eq!(
+            outputs[0].decision_kind,
+            ReconciliationDecisionKind::SupersedeExisting
+        );
+        for rejected in &outputs[1..] {
+            assert_eq!(
+                rejected.decision_kind,
+                ReconciliationDecisionKind::CreateNew
+            );
+            assert_eq!(rejected.matched_object_id, None);
+        }
     }
 }

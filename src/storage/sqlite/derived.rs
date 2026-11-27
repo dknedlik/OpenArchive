@@ -1,3 +1,9 @@
+use crate::storage::consolidation_store::{
+    discover, enqueue, load_material, source_entities, storage_error, AttemptInput,
+    ConsolidationMaterial, ConsolidationPage, ConsolidationQueries, ConsolidationSource,
+    ConsolidationStore, ConsolidationWrite, EntityConsolidatePayload, PersistDossierOutcome,
+    CANONICAL_ENTITY, RETIRE_DOSSIER, RETIRE_DOSSIER_EDGES,
+};
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -136,13 +142,30 @@ impl DerivedMetadataWriteStore for SqliteDerivedMetadataStore {
         &self,
         attempt: WriteDerivationAttempt,
     ) -> StorageResult<DerivationWriteResult> {
-        validate_derivation_attempt_structure(&attempt)?;
+        self.write_attempt(AttemptInput::Standard(&attempt))
+            .map(|(result, _)| result.expect("standard derivation attempts are always executed"))
+    }
+}
 
+impl SqliteDerivedMetadataStore {
+    fn write_attempt(
+        &self,
+        input: AttemptInput<'_>,
+    ) -> StorageResult<(Option<DerivationWriteResult>, PersistDossierOutcome)> {
         with_sqlite_write_retry(&self.config, || {
             let mut connection = open_connection(&self.config)?;
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|source| db_err(&self.config, source))?;
+
+            let attempt = match input.prepare(&mut SqliteConsolidationQueries(&tx))? {
+                Ok(attempt) => attempt,
+                Err(outcome) => {
+                    tx.commit().map_err(|source| db_err(&self.config, source))?;
+                    return Ok((None, outcome));
+                }
+            };
+            validate_derivation_attempt_structure(&attempt)?;
 
             let mut prev_inferred_link_ids: Vec<String> = Vec::new();
             if let Some(artifact_id) = attempt.run.artifact_id.as_deref() {
@@ -215,7 +238,12 @@ impl DerivedMetadataWriteStore for SqliteDerivedMetadataStore {
                 tx.execute(
                     "DELETE FROM oa_object_support
                      WHERE artifact_id = ?1
-                       AND origin_kind = 'inferred'",
+                       AND origin_kind = 'inferred'
+               AND NOT EXISTS (
+                   SELECT 1 FROM oa_derivation_run r
+                   WHERE r.derivation_run_id = oa_object_support.derivation_run_id
+                     AND r.run_type = 'entity_consolidation'
+               )",
                     [artifact_id],
                 )
                 .map_err(|source| db_err(&self.config, source))?;
@@ -350,7 +378,8 @@ impl DerivedMetadataWriteStore for SqliteDerivedMetadataStore {
                          WHERE derived_object_id = ?1
                            AND object_status = 'active'
                            AND origin_kind = 'inferred'
-                           AND derived_object_type <> 'entity'",
+                           AND derived_object_type <> 'entity'
+                           AND NOT (derived_object_type = 'summary' AND scope_type = 'global')",
                         [superseded_id],
                     )
                     .map_err(|source| db_err(&self.config, source))?;
@@ -397,6 +426,7 @@ impl DerivedMetadataWriteStore for SqliteDerivedMetadataStore {
                     continue;
                 }
                 if link.link_type == ArchiveLinkType::Supersedes
+                    && matches!(input, AttemptInput::Standard(_))
                     && !actually_superseded.contains(&target_object_id)
                 {
                     continue;
@@ -491,10 +521,155 @@ impl DerivedMetadataWriteStore for SqliteDerivedMetadataStore {
             }
             tx.commit().map_err(|source| db_err(&self.config, source))?;
 
-            Ok(DerivationWriteResult {
-                derivation_run_id: attempt.run.derivation_run_id.clone(),
-                derived_object_ids,
-            })
+            Ok((
+                Some(DerivationWriteResult {
+                    derivation_run_id: attempt.run.derivation_run_id.clone(),
+                    derived_object_ids,
+                }),
+                PersistDossierOutcome::Written,
+            ))
         })
+    }
+}
+
+impl ConsolidationStore for SqliteDerivedMetadataStore {
+    fn discover_consolidation(
+        &self,
+        after: Option<&str>,
+        min_memories: usize,
+        max_memories: usize,
+        limit: usize,
+    ) -> StorageResult<ConsolidationPage> {
+        let connection = crate::sqlite_db::connect_read_only(&self.config)?;
+        discover(
+            &mut SqliteConsolidationQueries(&connection),
+            after,
+            min_memories,
+            max_memories,
+            limit,
+        )
+    }
+
+    fn load_consolidation_material(
+        &self,
+        entity_id: &str,
+        max_memories: usize,
+    ) -> StorageResult<Option<ConsolidationMaterial>> {
+        let connection = crate::sqlite_db::connect_read_only(&self.config)?;
+        load_material(
+            &mut SqliteConsolidationQueries(&connection),
+            entity_id,
+            max_memories,
+        )
+    }
+
+    fn entities_for_consolidation_source(
+        &self,
+        source: ConsolidationSource<'_>,
+    ) -> StorageResult<Vec<String>> {
+        let connection = open_connection(&self.config)?;
+        source_entities(&mut SqliteConsolidationQueries(&connection), source)
+    }
+
+    fn schedule_consolidation(
+        &self,
+        payload: &EntityConsolidatePayload,
+        min_memories: usize,
+        max_memories: usize,
+        force: bool,
+    ) -> StorageResult<bool> {
+        with_sqlite_write_retry(&self.config, || {
+            let mut connection = open_connection(&self.config)?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|source| db_err(&self.config, source))?;
+            let job = enqueue(
+                &mut SqliteConsolidationQueries(&tx),
+                payload,
+                min_memories,
+                max_memories,
+                force,
+            )?;
+            let Some(job) = job else {
+                return Ok(false);
+            };
+            insert_job_in_tx(&tx, &job)?;
+            tx.commit().map_err(|source| db_err(&self.config, source))?;
+            Ok(true)
+        })
+    }
+
+    fn persist_dossier(
+        &self,
+        write: &ConsolidationWrite<'_>,
+    ) -> StorageResult<PersistDossierOutcome> {
+        self.write_attempt(AttemptInput::Dossier(write))
+            .map(|(_, outcome)| outcome)
+    }
+}
+
+struct SqliteConsolidationQueries<'a>(&'a rusqlite::Connection);
+
+impl ConsolidationQueries for SqliteConsolidationQueries<'_> {
+    fn query<const N: usize>(
+        &mut self,
+        sql: &str,
+        value: &str,
+    ) -> StorageResult<Vec<[Option<String>; N]>> {
+        let sql = sql
+            .replace("@id", "?1")
+            .replace(
+                "@fingerprint",
+                "json_extract(d.object_json, '$.consolidation_fingerprint')",
+            )
+            .replace("@time", "julianday")
+            .replace("@now", "julianday('now')")
+            .replace("@text_m_from", "m.valid_from")
+            .replace("@text_m_to", "m.valid_to")
+            .replace("@text_l_from", "l.valid_from")
+            .replace("@text_l_to", "l.valid_to");
+        let query = || {
+            let mut statement = self.0.prepare(&sql)?;
+            let rows = statement.query_map([value], |row| {
+                let mut values = std::array::from_fn(|_| None);
+                for (index, value) in values.iter_mut().enumerate() {
+                    *value = row.get(index)?;
+                }
+                Ok(values)
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+        };
+        query().map_err(|source| storage_error("query material", source))
+    }
+
+    fn has_active_job(&mut self, entity_id: &str) -> StorageResult<bool> {
+        let rows = self.query::<1>(
+            "SELECT job_id FROM oa_enrichment_job WHERE job_type = 'entity_consolidate'
+             AND job_status IN ('pending', 'running', 'retryable')
+             AND json_extract(payload_json, '$.entity_id') = @id",
+            entity_id,
+        )?;
+        Ok(!rows.is_empty())
+    }
+
+    fn lock_entity(&mut self, entity_id: &str) -> StorageResult<bool> {
+        // Both consolidation writes use an IMMEDIATE transaction.
+        Ok(!self.query::<1>(&format!(
+            "SELECT derived_object_id FROM oa_derived_object WHERE derived_object_id = @id AND {CANONICAL_ENTITY}"
+        ), entity_id)?.is_empty())
+    }
+
+    fn retire_dossier(&mut self, dossier_id: &str) -> StorageResult<()> {
+        let object_sql = RETIRE_DOSSIER.replace("@id", "?1");
+        self.0
+            .execute(&object_sql, [dossier_id])
+            .map_err(|source| storage_error("retire dossier", source))?;
+        let sql = RETIRE_DOSSIER_EDGES
+            .replace("@id", "?1")
+            .replace("@now", "strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+        self.0
+            .execute(&sql, [dossier_id])
+            .map(|_| ())
+            .map_err(|source| storage_error("retire dossier edges", source))
     }
 }

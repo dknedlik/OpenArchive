@@ -277,6 +277,7 @@ pub fn seed_postgres_stub_derivations(
                             title: Some("Summary".to_string()),
                             body_text: "Summary for retrieval testing".to_string(),
                             object_json: Some(SummaryObjectJson {
+                                dossier: None,
                                 summary_kind: Some("artifact_context_pack".to_string()),
                                 summary_version: Some("v2".to_string()),
                                 classifications: Vec::new(),
@@ -377,6 +378,7 @@ pub(super) fn fixture_derivation_attempt(
                         title: Some("conversation_summary".to_string()),
                         body_text: "This conversation covered setup and parting.".to_string(),
                         object_json: Some(SummaryObjectJson {
+                            dossier: None,
                             summary_kind: Some("conversation_resume".to_string()),
                             summary_version: Some("2".to_string()),
                             classifications: vec![ClassificationTag {

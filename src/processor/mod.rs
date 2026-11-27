@@ -1,4 +1,5 @@
 mod anthropic;
+mod consolidation;
 mod extraction_pipeline;
 mod gemini;
 mod grok;
@@ -43,4 +44,9 @@ pub(crate) use pipeline::{
     cleanup_artifact_processor_output, preview, reconciliation_output_schema,
     reconciliation_output_schema_wrapper, should_retry_with_repair, validate_input,
     ModelReconciliationOutput, RECONCILIATION_SYSTEM_PROMPT,
+};
+
+pub use consolidation::{
+    ConsolidationProcessor, ConsolidationProcessorInput, ConsolidationProcessorOutput,
+    StubConsolidationProcessor,
 };

@@ -1392,7 +1392,14 @@ pub fn get_related_objects(
                 al.link_type, al.predicate, al.confidence_score::double precision, al.rationale,
                 to_char(al.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                 to_char(al.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
-                to_char(al.invalidated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS invalidated_at
+                to_char(al.invalidated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS invalidated_at,
+                CASE WHEN al.target_object_id = $1 AND al.link_type = 'about'
+                        AND al.predicate = 'living_dossier' AND al.invalidated_at IS NULL
+                        AND d.object_status = 'active' AND d.derived_object_type = 'summary'
+                        AND d.scope_type = 'global' AND d.origin_kind = 'inferred'
+                       AND d.artifact_id IS NULL AND d.scope_id = al.target_object_id
+                        AND d.candidate_key = 'dossier:' || al.target_object_id
+                       THEN 1 ELSE 0 END AS canonical_living_dossier
          FROM oa_archive_link al
          JOIN oa_derived_object d
            ON d.derived_object_id = CASE
@@ -1401,7 +1408,8 @@ pub fn get_related_objects(
               END
          WHERE (al.source_object_id = $1 OR al.target_object_id = $1)
            {active_filter}
-         ORDER BY al.created_at DESC, al.archive_link_id ASC
+         ORDER BY canonical_living_dossier DESC,
+                      al.created_at DESC, al.archive_link_id ASC
          LIMIT $2"
     );
 
@@ -1464,6 +1472,7 @@ pub fn get_related_objects(
             valid_from: row.get(12),
             valid_to: row.get(13),
             invalidated_at: row.get(14),
+            canonical_living_dossier: row.get::<_, i32>(15) == 1,
         });
     }
 
@@ -1524,6 +1533,7 @@ pub fn get_related_objects(
                 valid_from: None,
                 valid_to: None,
                 invalidated_at: None,
+                canonical_living_dossier: false,
             });
             if results.len() >= limit {
                 break;

@@ -479,6 +479,7 @@ fn reenrichment_preserves_live_mcp_memories_and_other_artifact_support() {
                             title: Some("Summary A v1".to_string()),
                             body_text: "First summary".to_string(),
                             object_json: Some(SummaryObjectJson {
+                                dossier: None,
                                 summary_kind: Some("artifact".to_string()),
                                 summary_version: Some("v2".to_string()),
                                 classifications: Vec::new(),
@@ -596,6 +597,7 @@ fn reenrichment_preserves_live_mcp_memories_and_other_artifact_support() {
                         title: Some("Summary A v2".to_string()),
                         body_text: "Refreshed summary".to_string(),
                         object_json: Some(SummaryObjectJson {
+                            dossier: None,
                             summary_kind: Some("artifact".to_string()),
                             summary_version: Some("v2".to_string()),
                             classifications: Vec::new(),
@@ -826,6 +828,7 @@ fn global_entities_and_summary_classifications_searchable_via_oracle_search_and_
                         title: Some("Research Notes".to_string()),
                         body_text: "Discussion of synaptic plasticity.".to_string(),
                         object_json: Some(SummaryObjectJson {
+                            dossier: None,
                             summary_kind: Some("artifact".to_string()),
                             summary_version: Some("v2".to_string()),
                             classifications: vec![ClassificationTag {
@@ -1008,6 +1011,7 @@ fn object_reconcile_links_sibling_memories_within_same_mcp_live_session() {
 
     // Run real ObjectReconcile worker briefly and verify it links mem-sib-2 --Supports--> mem-sib-1!
     let pipeline_config = EnrichmentPipelineConfig {
+        consolidation: Default::default(),
         poll_interval: Duration::from_millis(15),
         direct: DirectPipelineModeConfig {
             extract_workers: 0,
@@ -1038,6 +1042,7 @@ fn object_reconcile_links_sibling_memories_within_same_mcp_live_session() {
         &pipeline_config,
         InferenceExecutionMode::Direct,
         EnrichmentPipelineResources {
+            consolidation_store: None,
             job_store: job_store.clone(),
             read_store: Arc::new(OracleArtifactReadStore::new(db.config.clone())),
             state_store: Arc::new(OracleDerivedMetadataStore::new(db.config.clone())),
@@ -1911,4 +1916,20 @@ fn oracle_subject_context_and_support_count_parity() {
     assert!(!topic.entities.is_empty());
     assert!(!topic.memories.is_empty());
     assert_eq!(topic.supporting_artifacts.len(), 2);
+}
+
+#[path = "support/consolidation.rs"]
+mod consolidation;
+
+#[test]
+#[ignore = "requires Oracle ADB 26ai; set OA_ORACLE_INTEGRATION_TESTS=1 and OA_ALLOW_SCHEMA_RESET=1"]
+fn living_dossier_contract() {
+    let db = OracleContractDb::reset();
+    let artifacts = [
+        seed_imported_artifact(&db.config, "dossier-a"),
+        seed_imported_artifact(&db.config, "dossier-b"),
+    ];
+    let store = OracleDerivedMetadataStore::new(db.config.clone());
+    let read = Arc::new(OracleRetrievalReadStore::new(db.config.clone()));
+    consolidation::exercise(&store, &store, read, &artifacts);
 }

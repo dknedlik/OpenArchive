@@ -411,6 +411,7 @@ pub enum JobType {
     ArtifactExtract,
     ArtifactReconcile,
     ObjectReconcile,
+    EntityConsolidate,
     DerivedObjectEmbed,
 }
 
@@ -419,6 +420,7 @@ impl JobType {
         match self {
             JobType::ArtifactExtract => "artifact_extract",
             JobType::ArtifactReconcile => "artifact_reconcile",
+            JobType::EntityConsolidate => "entity_consolidate",
             JobType::ObjectReconcile => "object_reconcile",
             JobType::DerivedObjectEmbed => "derived_object_embed",
         }
@@ -430,6 +432,7 @@ impl JobType {
         match value {
             "artifact_extract" => Some(Self::ArtifactExtract),
             "artifact_reconcile" => Some(Self::ArtifactReconcile),
+            "entity_consolidate" => Some(Self::EntityConsolidate),
             "object_reconcile" => Some(Self::ObjectReconcile),
             "derived_object_embed" => Some(Self::DerivedObjectEmbed),
             _ => None,
@@ -497,6 +500,7 @@ impl JobStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DerivationRunType {
+    EntityConsolidation,
     ArtifactExtraction,
     ArchiveRetrieval,
     ArtifactReconciliation,
@@ -507,6 +511,7 @@ pub enum DerivationRunType {
 impl DerivationRunType {
     pub fn as_str(&self) -> &'static str {
         match self {
+            DerivationRunType::EntityConsolidation => "entity_consolidation",
             DerivationRunType::ArtifactExtraction => "artifact_extraction",
             DerivationRunType::ArchiveRetrieval => "archive_retrieval",
             DerivationRunType::ArtifactReconciliation => "artifact_reconciliation",
@@ -536,6 +541,7 @@ impl DerivationRunStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InputScopeType {
+    Global,
     Artifact,
     SegmentWindow,
     ArtifactReduce,
@@ -544,6 +550,7 @@ pub enum InputScopeType {
 impl InputScopeType {
     pub fn as_str(&self) -> &'static str {
         match self {
+            InputScopeType::Global => "global",
             InputScopeType::Artifact => "artifact",
             InputScopeType::SegmentWindow => "segment_window",
             InputScopeType::ArtifactReduce => "artifact_reduce",
@@ -1141,7 +1148,7 @@ pub struct PersistedEnrichmentBatch {
 }
 
 /// Data required to create one oa_derivation_run row.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NewDerivationRun {
     pub derivation_run_id: String,
     /// Optional FK to oa_artifact; `None` for global derivation/writeback runs.
@@ -1181,10 +1188,22 @@ pub struct ClassificationTag {
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct SummaryObjectJson {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub dossier: Option<DossierObjectJson>,
     pub summary_kind: Option<String>,
     pub summary_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub classifications: Vec<ClassificationTag>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DossierObjectJson {
+    pub candidate_key: String,
+    pub title: String,
+    pub body_text: String,
+    pub consolidation_fingerprint: String,
+    pub source_memory_ids: Vec<String>,
+    pub supported_memory_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

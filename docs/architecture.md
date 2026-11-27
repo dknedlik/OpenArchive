@@ -135,6 +135,25 @@ Execution modes:
 - `batch`: workers execute the same extraction and reconcile stages through
   provider batch processors without blocking a thread on completion
 
+### Background consolidation
+
+Artifact reconciliation links memories to canonical entities when the memory
+text names the entity. Artifact and object reconciliation check the entities
+affected by their graph changes. A periodic sweep also scans bounded pages of
+canonical entities for eligible dossiers. Both paths enqueue a durable
+`entity_consolidate` job when the active memory set meets the configured
+threshold and differs from the current dossier, or when an active dossier
+needs retirement because its eligible memory count fell below the threshold.
+
+A dedicated synchronous worker handles consolidation in either inference mode.
+The `ConsolidationStore` loads bounded evidence and the prior dossier before
+the processor calls inference. It then rechecks the fingerprint in the
+derivation transaction and writes the global summary, support rows, graph
+revision, and optional embedding job together. SQLite, Postgres, and Oracle
+share the fingerprint and persistence rules. Retirement preserves history and
+requires no inference. After a job completes, the worker checks for changes
+that arrived while the job held the active-job slot.
+
 The pipeline must remain:
 
 - durable across restarts

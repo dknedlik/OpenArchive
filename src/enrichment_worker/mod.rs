@@ -1,3 +1,4 @@
+mod consolidate;
 mod context;
 mod embedding;
 mod extract;
@@ -10,6 +11,7 @@ mod tests;
 
 use crate::config::ExtractionChunkingConfig;
 use crate::error::{WorkerError, WorkerResult};
+use crate::ids::new_id;
 use crate::processor::StubProcessorFactory;
 use crate::shutdown::ShutdownToken;
 use crate::storage::{
@@ -18,12 +20,11 @@ use crate::storage::{
 use context::{ExtractionPolicy, WorkerResources};
 use jobs::process_claimed_jobs;
 use log::{debug, error, info};
-use rand::random;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+pub use consolidate::consolidate_entity;
 pub use context::{EnrichmentPipelineResources, WorkerStartConfig};
 pub use pipeline::start_enrichment_pipeline;
 pub use reconcile::{
@@ -91,17 +92,6 @@ pub(super) fn complete_job(
         .map_err(|err| format!("failed to complete job {}: {}", job_id, err))
 }
 
-pub(super) fn new_id(prefix: &str) -> String {
-    static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let entropy = random::<u64>();
-    format!("{prefix}-{nanos:x}-{counter:x}-{entropy:x}")
-}
-
 /// Start enrichment worker pool with shutdown capability.
 pub fn start_enrichment_workers(
     config: &crate::config::HttpConfig,
@@ -123,6 +113,7 @@ pub fn start_enrichment_workers(
             read_store,
             state_store,
             derived_store,
+            consolidation_store: None,
             cross_artifact_store: None,
             lookup_store: None,
             writeback_store: None,
@@ -147,12 +138,20 @@ pub fn start_enrichment_workers_with_factory(
         read_store,
         state_store,
         derived_store,
+        consolidation_store,
         cross_artifact_store,
         lookup_store,
         writeback_store,
         embedding_store,
         embedding_provider,
     } = resources;
+    let consolidation = consolidation_store.map(|store| {
+        Arc::new(context::ConsolidationResources {
+            store,
+            config: crate::config::ConsolidationConfig::default(),
+        })
+    });
+
     let pid = std::process::id();
     let poll_interval = Duration::from_millis(http.enrichment_poll_interval_ms);
 
@@ -169,6 +168,7 @@ pub fn start_enrichment_workers_with_factory(
             let embedding_store = embedding_store.clone();
             let embedding_provider = embedding_provider.clone();
             let shutdown = shutdown.clone();
+            let consolidation = consolidation.clone();
             let processor_factory = Arc::clone(&processor_factory);
             let chunking = Arc::new(ExtractionChunkingConfig {
                 max_segments_per_chunk: 20,
@@ -191,6 +191,7 @@ pub fn start_enrichment_workers_with_factory(
                             embedding_store,
                             embedding_provider,
                             processor_factory,
+                            consolidation,
                         },
                         chunking,
                         poll_interval,
