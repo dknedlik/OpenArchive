@@ -292,13 +292,24 @@ fn summarize_text(text: &str) -> String {
     if compact.len() <= MAX_LEN {
         compact
     } else {
-        format!("{}...", &compact[..MAX_LEN])
+        let mut end = MAX_LEN;
+        while end > 0 && !compact.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &compact[..end])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarize_text_truncates_safely_on_multibyte_char_boundary() {
+        let input = format!("{}—after", "a".repeat(79));
+        let summary = summarize_text(&input);
+        assert_eq!(summary, format!("{}...", "a".repeat(79)));
+    }
 
     #[test]
     fn parses_grok_fixture_and_strips_inline_markup() {
