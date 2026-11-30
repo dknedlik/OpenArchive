@@ -354,6 +354,19 @@ fn sanitize_gemini_schema_value(value: &serde_json::Value) -> serde_json::Value 
                     sanitized.insert(key.clone(), normalized);
                     continue;
                 }
+                if key == "properties" {
+                    if let serde_json::Value::Object(props) = child {
+                        let mut sanitized_props = serde_json::Map::new();
+                        for (prop_name, prop_schema) in props {
+                            sanitized_props.insert(
+                                prop_name.clone(),
+                                sanitize_gemini_schema_value(prop_schema),
+                            );
+                        }
+                        sanitized.insert(key.clone(), serde_json::Value::Object(sanitized_props));
+                        continue;
+                    }
+                }
                 sanitized.insert(key.clone(), sanitize_gemini_schema_value(child));
             }
             serde_json::Value::Object(sanitized)
@@ -832,6 +845,17 @@ mod response_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn normalize_gemini_response_schema_preserves_property_names_matching_keywords() {
+        let normalized = normalize_gemini_response_schema(
+            &crate::processor::extraction_pipeline::extraction_output_schema_wrapper(),
+        );
+        let entity_props = &normalized["properties"]["entities"]["items"]["properties"];
+        assert_eq!(entity_props["description"]["type"], "STRING");
+        assert_eq!(entity_props["display_name"]["type"], "STRING");
+        assert_eq!(entity_props["entity_type"]["type"], "STRING");
     }
 
     #[test]
