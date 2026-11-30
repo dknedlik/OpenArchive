@@ -477,9 +477,9 @@ fn enrichment_pipeline_defaults_include_windowed_chunking_profile() {
     let config =
         EnrichmentPipelineConfig::from_env().expect("pipeline config should load defaults");
 
-    assert_eq!(config.chunking.max_segments_per_chunk, 20);
+    assert_eq!(config.chunking.max_segments_per_chunk, 200);
     assert_eq!(config.chunking.chunk_overlap_segments, 4);
-    assert_eq!(config.chunking.max_chars_per_chunk, 25_000);
+    assert_eq!(config.chunking.max_chars_per_chunk, 200_000);
     assert_eq!(config.direct.embedding_workers, 1);
     assert_eq!(config.batch.embedding_workers, 1);
 }

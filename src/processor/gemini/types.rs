@@ -71,12 +71,20 @@ pub(super) struct GeminiTextPart {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct GeminiThinkingConfig {
+    pub(super) thinking_budget: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct GeminiGenerationConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) response_mime_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) response_schema: Option<serde_json::Value>,
     pub(super) max_output_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) thinking_config: Option<GeminiThinkingConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

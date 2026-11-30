@@ -45,6 +45,7 @@ pub struct GeminiConfig {
     pub base_url: String,
     pub max_output_tokens: u32,
     pub repair_max_output_tokens: u32,
+    pub thinking_budget: Option<u32>,
     pub heavy_model: String,
     pub fast_model: String,
     pub batch_enabled: bool,
@@ -66,6 +67,15 @@ impl GeminiConfig {
         heavy_model: String,
         fast_model: String,
     ) -> ConfigResult<Self> {
+        let thinking_budget = match env::var("OA_GEMINI_THINKING_BUDGET") {
+            Ok(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<u32>().map_err(|_| {
+                ConfigError::InvalidPositiveIntegerEnv {
+                    key: "OA_GEMINI_THINKING_BUDGET",
+                    value: raw,
+                }
+            })?),
+            _ => None,
+        };
         Ok(Self {
             api_key,
             base_url: env::var("OA_GEMINI_BASE_URL")
@@ -78,6 +88,7 @@ impl GeminiConfig {
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(8000),
+            thinking_budget,
             heavy_model,
             fast_model,
             batch_enabled: env::var("OA_GEMINI_BATCH_ENABLED")

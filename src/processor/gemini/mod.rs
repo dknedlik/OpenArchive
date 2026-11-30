@@ -19,7 +19,7 @@ use types::{
     GeminiBatchCreateRequest, GeminiBatchDefinition, GeminiBatchInputConfig, GeminiBatchOperation,
     GeminiBatchRequestEntry, GeminiBatchRequestMetadata, GeminiGenerateContentRequest,
     GeminiGenerateContentResponse, GeminiGenerationConfig, GeminiInlineBatchRequests,
-    GeminiRequestContent, GeminiTextPart,
+    GeminiRequestContent, GeminiTextPart, GeminiThinkingConfig,
 };
 
 pub use types::{GeminiBatchEnrichmentRequest, GeminiBatchJob};
@@ -143,6 +143,7 @@ struct GeminiClient {
     client: Client,
     base_url: String,
     max_output_tokens: u32,
+    thinking_budget: Option<u32>,
 }
 
 impl GeminiClient {
@@ -166,6 +167,7 @@ impl GeminiClient {
             client,
             base_url: config.base_url.trim_end_matches('/').to_string(),
             max_output_tokens: config.max_output_tokens,
+            thinking_budget: config.thinking_budget,
         })
     }
 
@@ -200,6 +202,9 @@ impl GeminiClient {
                 response_mime_type: Some("application/json".to_string()),
                 response_schema: Some(normalize_gemini_response_schema(schema)),
                 max_output_tokens,
+                thinking_config: self
+                    .thinking_budget
+                    .map(|thinking_budget| GeminiThinkingConfig { thinking_budget }),
             },
         };
         let request_body = serde_json::to_vec(&body)
@@ -226,7 +231,18 @@ impl GeminiClient {
             ));
         }
 
-        parse_generate_content_result(&response_text, max_output_tokens)
+        let result = parse_generate_content_result(&response_text, max_output_tokens)?;
+        if let Some(usage) = &result.usage {
+            info!(
+                "gemini generateContent model={} input_tokens={:?} output_tokens={:?} reasoning_tokens={:?} total_tokens={:?}",
+                model,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.reasoning_tokens,
+                usage.total_tokens,
+            );
+        }
+        Ok(result)
     }
 
     fn complete_json_with_max_output_tokens(
@@ -456,6 +472,7 @@ pub struct GeminiBatchClient {
     client: Client,
     base_url: String,
     max_output_tokens: u32,
+    thinking_budget: Option<u32>,
     max_batch_jobs: usize,
     batch_max_bytes: usize,
     poll_interval: Duration,
@@ -482,6 +499,7 @@ impl GeminiBatchClient {
             client,
             base_url: config.base_url.trim_end_matches('/').to_string(),
             max_output_tokens: config.max_output_tokens,
+            thinking_budget: config.thinking_budget,
             max_batch_jobs: config.batch_max_jobs,
             batch_max_bytes: config.batch_max_bytes,
             poll_interval: config.batch_poll_interval,
@@ -499,7 +517,12 @@ impl GeminiBatchClient {
             self.base_url,
             normalize_model_resource(model)
         );
-        let request_body = serialize_batch(display_name, requests, self.max_output_tokens)?;
+        let request_body = serialize_batch_with_thinking(
+            display_name,
+            requests,
+            self.max_output_tokens,
+            self.thinking_budget,
+        )?;
         if request_body.len() > self.batch_max_bytes {
             return Err(ProcessorError::InvalidInput {
                 detail: format!(
@@ -676,6 +699,15 @@ fn serialize_batch(
     requests: &[GeminiBatchEnrichmentRequest],
     default_max_output_tokens: u32,
 ) -> Result<Vec<u8>, ProcessorError> {
+    serialize_batch_with_thinking(display_name, requests, default_max_output_tokens, None)
+}
+
+fn serialize_batch_with_thinking(
+    display_name: Option<&str>,
+    requests: &[GeminiBatchEnrichmentRequest],
+    default_max_output_tokens: u32,
+    thinking_budget: Option<u32>,
+) -> Result<Vec<u8>, ProcessorError> {
     let body = GeminiBatchCreateRequest {
         batch: GeminiBatchDefinition {
             display_name: display_name.map(|value| value.to_string()),
@@ -705,6 +737,9 @@ fn serialize_batch(
                                     max_output_tokens: request
                                         .max_output_tokens
                                         .unwrap_or(default_max_output_tokens),
+                                    thinking_config: thinking_budget.map(|thinking_budget| {
+                                        GeminiThinkingConfig { thinking_budget }
+                                    }),
                                 },
                             },
                             metadata: GeminiBatchRequestMetadata {
@@ -944,6 +979,7 @@ mod response_tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
             max_output_tokens: 4000,
             repair_max_output_tokens: 8000,
+            thinking_budget: None,
             heavy_model: "gemini-2.5-pro".to_string(),
             fast_model: "gemini-2.5-flash".to_string(),
             batch_enabled: true,

@@ -257,6 +257,7 @@ fn prompt_inference_provider(
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
             max_output_tokens: 4000,
             repair_max_output_tokens: 8000,
+            thinking_budget: None,
             heavy_model: "gemini-2.0-flash".to_string(),
             fast_model: "gemini-2.0-flash-lite".to_string(),
             batch_enabled: false,

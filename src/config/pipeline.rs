@@ -142,11 +142,11 @@ impl EnrichmentPipelineConfig {
             consolidation: ConsolidationConfig::from_env()?,
             chunking: ExtractionChunkingConfig {
                 max_segments_per_chunk: positive_usize_env("OA_EXTRACT_CHUNK_SEGMENTS")?
-                    .unwrap_or(20),
+                    .unwrap_or(200),
                 chunk_overlap_segments: optional_usize_env("OA_EXTRACT_CHUNK_OVERLAP")?
                     .unwrap_or(4),
                 max_chars_per_chunk: positive_usize_env("OA_EXTRACT_CHUNK_MAX_CHARS")?
-                    .unwrap_or(25_000),
+                    .unwrap_or(200_000),
             },
         })
     }

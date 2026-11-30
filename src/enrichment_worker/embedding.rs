@@ -111,7 +111,21 @@ pub(super) fn process_embedding_job(
         .collect::<Vec<_>>();
     let vectors = embedding_provider.embed_texts(&texts).map_err(|err| {
         let message = format!("Embedding generation failed: {err}");
-        if embedding_error_is_retryable(&err) {
+        if matches!(
+            err,
+            crate::error::EmbeddingError::HttpStatus { status: 429, .. }
+        ) {
+            if let Err(reschedule_err) = job_store.reschedule_running_job(
+                worker_id,
+                &claimed_job.job_id,
+                &message,
+                RETRYABLE_INFERENCE_BACKOFF_SECONDS,
+            ) {
+                format!("{message}; additionally failed to reschedule rate-limited embedding job: {reschedule_err}")
+            } else {
+                message
+            }
+        } else if embedding_error_is_retryable(&err) {
             mark_job_retryable_message(
                 job_store,
                 worker_id,
@@ -255,7 +269,7 @@ pub(super) fn embedding_error_is_retryable(err: &crate::error::EmbeddingError) -
     match err {
         crate::error::EmbeddingError::SendRequest { .. }
         | crate::error::EmbeddingError::ReadResponse { .. } => true,
-        crate::error::EmbeddingError::HttpStatus { status, .. } => *status >= 500,
+        crate::error::EmbeddingError::HttpStatus { status, .. } => *status == 429 || *status >= 500,
         _ => false,
     }
 }
