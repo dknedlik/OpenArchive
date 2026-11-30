@@ -1333,3 +1333,70 @@ fn import_chatgpt_payload_zip_produces_same_artifacts_as_raw_json() {
         "zip and JSON should have different blob hashes"
     );
 }
+
+#[test]
+fn sharded_chatgpt_zip_is_detected_and_merged_in_numeric_order() {
+    let shard_0 = single_conversation_export();
+    let shard_1 = single_conversation_export().replace("\"conv-1\"", "\"conv-2\"");
+    let shard_10 = single_conversation_export().replace("\"conv-1\"", "\"conv-10\"");
+    let cursor = Cursor::new(Vec::<u8>::new());
+    let mut writer = zip::ZipWriter::new(cursor);
+
+    // Write out of order and include unrelated JSON files to ensure strict matching.
+    writer
+        .start_file(
+            "export/conversations-010.json",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+    writer.write_all(shard_10.as_bytes()).unwrap();
+
+    writer
+        .start_file(
+            "export/conversations-000.json",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+    writer.write_all(shard_0.as_bytes()).unwrap();
+
+    writer
+        .start_file(
+            "export/conversations-001.json",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+    writer.write_all(shard_1.as_bytes()).unwrap();
+
+    writer
+        .start_file(
+            "export/conversation_summaries.json",
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+    writer.write_all(b"{}").unwrap();
+
+    let zip_bytes = writer.finish().unwrap().into_inner();
+    assert!(crate::looks_like_chatgpt_zip(&zip_bytes));
+    assert!(crate::is_chatgpt_conversations_filename(
+        "conversations-000.json"
+    ));
+    assert!(!crate::is_chatgpt_conversations_filename(
+        "conversation_summaries.json"
+    ));
+    assert!(!crate::is_chatgpt_conversations_filename(
+        "conversations-backup.json"
+    ));
+
+    let store = MockStore::new();
+    let object_store = MockObjectStore::new();
+    let response = import_chatgpt_payload(&store, &object_store, &zip_bytes).unwrap();
+    assert_eq!(response.artifacts.len(), 3);
+
+    let captured = store.captured.lock().unwrap();
+    let keys: Vec<_> = captured[0]
+        .artifact_sets
+        .iter()
+        .map(|s| s.artifact.source_conversation_key.as_deref())
+        .collect();
+    assert_eq!(keys, vec![Some("conv-1"), Some("conv-2"), Some("conv-10")]);
+}

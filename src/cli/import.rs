@@ -291,6 +291,31 @@ fn plan_auto_imports(path: &Path) -> Result<Vec<PlannedImport>, anyhow::Error> {
             return plan_obsidian_import(path);
         }
 
+        let conversations_file = path.join("conversations.json");
+        if conversations_file.is_file() {
+            let bytes = fs::read(&conversations_file)
+                .with_context(|| format!("failed to read {}", conversations_file.display()))?;
+            if let Some(detected) = detect_conversation_mode(&conversations_file, &bytes) {
+                return Ok(vec![PlannedImport::with_bytes(
+                    conversations_file,
+                    detected,
+                    bytes,
+                )]);
+            }
+        }
+
+        let chatgpt_shards = collect_chatgpt_conversation_shards(path)?;
+        if !chatgpt_shards.is_empty() {
+            return chatgpt_shards
+                .into_iter()
+                .map(|shard| {
+                    let bytes = fs::read(&shard)
+                        .with_context(|| format!("failed to read {}", shard.display()))?;
+                    Ok(PlannedImport::with_bytes(shard, ImportMode::Chatgpt, bytes))
+                })
+                .collect();
+        }
+
         let mut planned = plan_document_imports(ImportMode::Markdown, path, &["md", "markdown"])?;
         planned.extend(plan_document_imports(
             ImportMode::Text,
@@ -377,6 +402,25 @@ fn plan_conversation_import(
         if nested.is_file() {
             return plan_conversation_import(mode, &nested);
         }
+        if mode == ImportMode::Chatgpt {
+            let shards = collect_chatgpt_conversation_shards(path)?;
+            if !shards.is_empty() {
+                return shards
+                    .into_iter()
+                    .map(|shard| {
+                        let bytes = fs::read(&shard)
+                            .with_context(|| format!("failed to read {}", shard.display()))?;
+                        Ok(PlannedImport::with_bytes(shard, mode, bytes))
+                    })
+                    .collect();
+            }
+            return Err(anyhow::anyhow!(
+                "{} import: no {} or conversations-NNN.json shards found in {}",
+                mode.label(),
+                default_name,
+                path.display()
+            ));
+        }
         return Err(anyhow::anyhow!(
             "{} import: no {} found in {}",
             mode.label(),
@@ -393,6 +437,38 @@ fn plan_conversation_import(
         mode,
         payload_bytes,
     )])
+}
+
+fn collect_chatgpt_conversation_shards(dir: &Path) -> Result<Vec<PathBuf>, anyhow::Error> {
+    let mut shards = Vec::new();
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("failed to read directory {}", dir.display()))?
+    {
+        let entry = entry.with_context(|| format!("failed to read directory {}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if open_archive::is_chatgpt_sharded_conversations_filename(name) {
+            shards.push(path);
+        }
+    }
+    shards.sort_by(|left, right| {
+        let left_name = left
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let right_name = right
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        open_archive::chatgpt_shard_sort_key(left_name)
+            .cmp(&open_archive::chatgpt_shard_sort_key(right_name))
+    });
+    Ok(shards)
 }
 
 fn plan_document_imports(
@@ -458,7 +534,7 @@ fn detect_conversation_mode(path: &Path, payload_bytes: &[u8]) -> Option<ImportM
     if path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("conversations.json"))
+        .is_some_and(open_archive::is_chatgpt_conversations_filename)
         && parser::chatgpt::parse_conversations(payload_bytes).is_ok()
     {
         return Some(ImportMode::Chatgpt);
@@ -664,5 +740,50 @@ mod tests {
         // Full chain should include both context and source
         assert!(err_str.contains("while importing document"));
         assert!(err_str.contains("file not found"));
+    }
+
+    #[test]
+    fn plan_chatgpt_directory_collects_sharded_conversations_in_numeric_order() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("conversations-010.json"), b"[]").unwrap();
+        fs::write(dir.path().join("conversations-000.json"), b"[]").unwrap();
+        fs::write(dir.path().join("conversations-002.json"), b"[]").unwrap();
+        fs::write(dir.path().join("conversation_summaries.json"), b"{}").unwrap();
+        fs::write(dir.path().join("export_manifest.json"), b"{}").unwrap();
+
+        let planned = plan_conversation_import(ImportMode::Chatgpt, dir.path()).unwrap();
+        let names: Vec<_> = planned
+            .iter()
+            .map(|p| {
+                p.import_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "conversations-000.json",
+                "conversations-002.json",
+                "conversations-010.json"
+            ]
+        );
+        assert!(planned.iter().all(|p| p.mode == ImportMode::Chatgpt));
+
+        let auto_planned = plan_auto_imports(dir.path()).unwrap();
+        let auto_names: Vec<_> = auto_planned
+            .iter()
+            .map(|p| {
+                p.import_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(auto_names, names);
+        assert!(auto_planned.iter().all(|p| p.mode == ImportMode::Chatgpt));
     }
 }

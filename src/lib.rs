@@ -30,5 +30,8 @@ pub use error::{
     ConfigError, DbError, EmbeddingError, MigrationsError, ObjectStoreError, OpenArchiveError,
     ParserError, Result, SecretStoreError, StorageError, WorkerError, WorkerResult,
 };
-pub use import_service::looks_like_chatgpt_zip;
+pub use import_service::{
+    chatgpt_shard_sort_key, is_chatgpt_conversations_filename,
+    is_chatgpt_sharded_conversations_filename, looks_like_chatgpt_zip,
+};
 pub use secrets::{SecretBackend, SecretStore};

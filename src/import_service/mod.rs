@@ -17,7 +17,10 @@ use crate::storage::{
     ArtifactClass, ImportWriteResult, ImportWriteStore, PayloadFormat, SourceType,
 };
 
-pub use chatgpt::looks_like_chatgpt_zip;
+pub use chatgpt::{
+    chatgpt_shard_sort_key, is_chatgpt_conversations_filename,
+    is_chatgpt_sharded_conversations_filename, looks_like_chatgpt_zip,
+};
 pub use dispatch::import_payload;
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
