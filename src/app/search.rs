@@ -255,11 +255,11 @@ fn should_supplement_archive_hits(
 }
 
 fn archive_semantic_snippet(result: &DerivedObjectSearchResult) -> String {
-    result
-        .title
-        .clone()
-        .or_else(|| result.body_text.clone())
-        .unwrap_or_else(|| result.derived_object_type.as_str().to_string())
+    crate::storage::format_derived_object_snippet(
+        result.title.as_deref(),
+        result.body_text.as_deref(),
+        result.derived_object_type.as_str(),
+    )
 }
 
 fn archive_hit_group_key(hit: &ArchiveSearchHit) -> (bool, String) {

@@ -571,7 +571,7 @@ impl ArchiveSearchReadStore for SqliteRetrievalReadStore {
             };
             let sql = format!(
                 "SELECT d.artifact_id, d.derived_object_id, d.derived_object_type,
-                        COALESCE(d.title, d.body_text, ''),
+                        d.title, substr(d.body_text, 1, 400),
                         bm25(oa_derived_object_fts) AS rank_score,
                         a.started_at, a.ended_at
                  FROM oa_derived_object_fts
@@ -589,17 +589,22 @@ impl ArchiveSearchReadStore for SqliteRetrievalReadStore {
                 .map_err(|source| db_err(&self.config, source))?;
             let rows = stmt
                 .query_map(params_from_iter(values.iter()), |row| {
-                    let bm25: f64 = row.get(4)?;
+                    let derived_type = parse_derived_object_type(row.get(2)?)?;
+                    let title: Option<String> = row.get(3)?;
+                    let body_text: Option<String> = row.get(4)?;
+                    let bm25: f64 = row.get(5)?;
                     Ok(ArchiveSearchCandidate {
                         artifact_id: row.get(0)?,
                         match_record_id: row.get(1)?,
-                        match_kind: SearchCandidateKind::DerivedObject {
-                            derived_type: parse_derived_object_type(row.get(2)?)?,
-                        },
-                        snippet: row.get::<_, String>(3)?,
+                        match_kind: SearchCandidateKind::DerivedObject { derived_type },
+                        snippet: crate::storage::format_derived_object_snippet(
+                            title.as_deref(),
+                            body_text.as_deref(),
+                            derived_type.as_str(),
+                        ),
                         score_hint: 260 + fts5_bm25_score_bonus(bm25),
-                        started_at: row.get(5)?,
-                        ended_at: row.get(6)?,
+                        started_at: row.get(6)?,
+                        ended_at: row.get(7)?,
                     })
                 })
                 .map_err(|source| db_err(&self.config, source))?;

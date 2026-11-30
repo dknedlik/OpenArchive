@@ -286,7 +286,11 @@ impl ArchiveSearchReadStore for OracleRetrievalReadStore {
         let mut branches = vec![format!(
             "SELECT d.artifact_id AS artifact_id, d.derived_object_id AS record_id,
                     'derived_object' AS match_kind, d.derived_object_type AS object_type,
-                    COALESCE(d.title, DBMS_LOB.SUBSTR(d.body_text, 240, 1)) AS snippet,
+                    CASE
+                        WHEN d.title IS NOT NULL AND d.body_text IS NOT NULL
+                        THEN d.title || ': ' || DBMS_LOB.SUBSTR(d.body_text, 200, 1)
+                        ELSE COALESCE(d.title, DBMS_LOB.SUBSTR(d.body_text, 240, 1))
+                    END AS snippet,
                     {started} AS started_at, {ended} AS ended_at,
                     260 AS base_score, {derived_rank} AS hits
              FROM {OBJECT_FROM}

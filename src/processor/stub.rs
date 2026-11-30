@@ -77,6 +77,7 @@ impl ArtifactProcessor for StubProcessor {
                         .clone()
                         .unwrap_or_else(|| format!("Participant {index}")),
                     entity_type: "participant".to_string(),
+                    description: None,
                 })
                 .collect(),
             relationships: if input.participants.len() >= 2 {

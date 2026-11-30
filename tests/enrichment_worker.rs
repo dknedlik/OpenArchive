@@ -374,6 +374,7 @@ fn test_entity_only_reconciliation_runs_processor() {
                 entity_key: "enceladus".to_string(),
                 display_name: "Enceladus".to_string(),
                 entity_type: "astronomical_body".to_string(),
+                description: None,
             }],
             relationships: Vec::new(),
             status: "completed".to_string(),

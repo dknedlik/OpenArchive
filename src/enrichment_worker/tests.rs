@@ -163,6 +163,7 @@ fn prepare_reconciliation_work_does_not_auto_merge_entities_by_embedding_similar
             entity_key: "entity:postgres 16:software".to_string(),
             display_name: "Postgres 16".to_string(),
             entity_type: "software".to_string(),
+            description: None,
         }],
         relationships: Vec::new(),
         retrieval_results_json: "[]".to_string(),
@@ -235,11 +236,13 @@ fn sample_extraction_result() -> ArtifactExtractionResult {
                 entity_key: "entity:openarchive:software".to_string(),
                 display_name: "OpenArchive".to_string(),
                 entity_type: "software".to_string(),
+                description: None,
             },
             CandidateEntity {
                 entity_key: "entity:sqlite:software".to_string(),
                 display_name: "SQLite".to_string(),
                 entity_type: "software".to_string(),
+                description: None,
             },
         ],
         relationships: vec![CandidateRelationship {

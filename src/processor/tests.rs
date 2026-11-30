@@ -471,6 +471,7 @@ fn cleanup_preserves_output_counts_without_archetype_caps() {
                 entity_key: format!("entity-{index}"),
                 display_name: format!("Entity {index}"),
                 entity_type: "system".to_string(),
+                description: None,
             })
             .collect(),
         relationships: vec![
@@ -537,31 +538,37 @@ fn cleanup_dedupes_and_sanitizes_outputs_generically() {
                 entity_key: "entity-a".to_string(),
                 display_name: "Alice".to_string(),
                 entity_type: "person".to_string(),
+                description: None,
             },
             EntityOutput {
                 entity_key: "entity-a-duplicate".to_string(),
                 display_name: "Alice".to_string(),
                 entity_type: "person".to_string(),
+                description: None,
             },
             EntityOutput {
                 entity_key: "entity-b".to_string(),
                 display_name: "Worker".to_string(),
                 entity_type: "system".to_string(),
+                description: None,
             },
             EntityOutput {
                 entity_key: "entity-c".to_string(),
                 display_name: ".obsidian/snippets/".to_string(),
                 entity_type: "technology".to_string(),
+                description: None,
             },
             EntityOutput {
                 entity_key: "entity-d".to_string(),
                 display_name: "Translations".to_string(),
                 entity_type: "concept".to_string(),
+                description: None,
             },
             EntityOutput {
                 entity_key: "entity-e".to_string(),
                 display_name: "Claude User".to_string(),
                 entity_type: "person".to_string(),
+                description: None,
             },
         ],
         relationships: vec![
@@ -657,6 +664,7 @@ fn sample_reconciliation_input() -> ReconciliationProcessorInput {
             entity_key: "worker".to_string(),
             display_name: "Worker".to_string(),
             entity_type: "system".to_string(),
+            description: None,
         }],
         relationships: Vec::new(),
         retrieval_results_json: serde_json::json!([

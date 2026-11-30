@@ -293,7 +293,7 @@ fn render_artifact_text(input: &ArtifactProcessorInput) -> String {
 }
 
 pub(crate) fn extraction_system_prompt() -> &'static str {
-    "You are OpenArchive's extraction engine. Return valid JSON matching the schema only; use empty arrays for empty sections. Be accurate and conservative, add no unsupported claims, and use no segment references or citations. Prefer fewer high-value extractions. Keep memories durable and non-overlapping; merge repetitions. For reference documents, retain principle or policy level memories and important named systems or technologies rather than section details. Prefer product and feature level entities over UI labels, file paths, directories, commands, speaker placeholders, or abstract concepts. Include relationships only when explicit between retained entities. Never invent entities from summaries. Use memory_type values personal_fact, preference, project_fact, ongoing_state, reference, or decision. Set every memory_scope to artifact and memory_scope_value to the artifact_id. Use canonical entity_type values from the schema."
+    "You are OpenArchive's extraction engine. Return valid JSON matching the schema only; use empty arrays for empty sections. Be accurate and conservative, add no unsupported claims, and use no segment references or citations. Prefer fewer high-value extractions. Keep memories durable, user- or project-specific, and non-overlapping; merge repetitions. Do NOT extract general world knowledge, textbook definitions, generic coding/OS explanations, or encyclopedic answers from assistant replies as memories — leave memories empty if a chat is purely general Q&A. Reserve memory_type=reference strictly for personal or project-specific references (internal systems, architectures, URLs, configs, or policies the user relies on). For reference documents, retain principle or policy level memories and important named systems or technologies rather than section details. Prefer product and feature level entities over UI labels, file paths, directories, commands, speaker placeholders, or abstract concepts. For every entity, write a concise 1-sentence canonical description without mentioning 'this artifact' or 'this conversation'. Include relationships only when explicit between retained entities. Never invent entities from summaries. Use memory_type values personal_fact, preference, project_fact, ongoing_state, reference, or decision. Set every memory_scope to artifact and memory_scope_value to the artifact_id. Use canonical entity_type values from the schema."
 }
 
 pub(crate) fn extraction_output_schema_wrapper() -> serde_json::Value {
@@ -395,10 +395,11 @@ pub(crate) fn extraction_output_schema() -> serde_json::Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["display_name", "entity_type"],
+                    "required": ["display_name", "entity_type", "description"],
                     "properties": {
                         "display_name": { "type": "string" },
-                        "entity_type": { "type": "string", "enum": ["person", "organization", "project", "system", "technology", "concept", "location", "product", "health", "event"] }
+                        "entity_type": { "type": "string", "enum": ["person", "organization", "project", "system", "technology", "concept", "location", "product", "health", "event"] },
+                        "description": { "type": "string" }
                     }
                 }
             },
@@ -462,6 +463,8 @@ struct RedesignMemory {
 struct RedesignEntity {
     display_name: String,
     entity_type: String,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -555,6 +558,7 @@ fn parse_extraction_pipeline_output(
                     ),
                     display_name: entity.display_name.trim().to_string(),
                     entity_type: canonical_type,
+                    description: entity.description.and_then(normalize_optional_text),
                 }
             })
             .collect(),
@@ -782,5 +786,44 @@ mod tests {
 
         assert_eq!(output.entities.len(), 1);
         assert!(output.relationships.is_empty());
+    }
+
+    #[test]
+    fn parse_extraction_pipeline_output_preserves_entity_description_and_snippet_format() {
+        let output = parse_extraction_pipeline_output(
+            &sample_input(),
+            &json!({
+                "summary": {
+                    "title": "HashBooks Design",
+                    "body_text": "Selected final logo direction for HashBooks."
+                },
+                "classifications": [],
+                "memories": [],
+                "entities": [
+                    {
+                        "display_name": "HashBooks",
+                        "entity_type": "product",
+                        "description": "Crypto accounting SaaS product built by the user."
+                    }
+                ],
+                "relationships": []
+            })
+            .to_string(),
+        )
+        .expect("extraction pipeline output should parse");
+
+        assert_eq!(
+            output.entities[0].description.as_deref(),
+            Some("Crypto accounting SaaS product built by the user.")
+        );
+        let snippet = crate::storage::format_derived_object_snippet(
+            Some("WTSS"),
+            Some("Routing component planned for OCI API Gateway migration."),
+            "summary",
+        );
+        assert_eq!(
+            snippet,
+            "WTSS: Routing component planned for OCI API Gateway migration."
+        );
     }
 }

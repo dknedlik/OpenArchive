@@ -687,6 +687,7 @@ pub(super) fn process_object_reconcile_job(
                                             .clone()
                                             .unwrap_or_else(|| target_key.clone()),
                                         entity_type: "concept".to_string(),
+                                        description: target.body_text.clone(),
                                     }],
                                 ),
                                 DerivedObjectType::Summary => (Vec::new(), Vec::new()),
@@ -830,6 +831,7 @@ fn build_reconciliation_input(
                 entity_key: entity.entity_key.clone(),
                 display_name: entity.display_name.clone(),
                 entity_type: entity.entity_type.clone(),
+                description: entity.description.clone(),
             })
             .collect(),
         "[]".to_string(),
@@ -908,12 +910,25 @@ impl ReconcileCandidate {
     fn body_text(&self) -> String {
         match self {
             Self::Memory(memory) => memory.body_text.clone(),
-            Self::Entity(entity) => format!(
-                "{} is a named {} mentioned in this artifact.",
-                entity.display_name, entity.entity_type
+            Self::Entity(entity) => canonical_entity_body_text(
+                &entity.display_name,
+                &entity.entity_type,
+                entity.description.as_deref(),
             ),
         }
     }
+}
+
+fn canonical_entity_body_text(
+    display_name: &str,
+    entity_type: &str,
+    description: Option<&str>,
+) -> String {
+    description
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{display_name} ({entity_type})"))
 }
 
 #[derive(Clone)]
@@ -1599,9 +1614,10 @@ pub(super) fn build_derivation_attempt(
                     valid_to: None,
                     payload: DerivedObjectPayload::Entity {
                         title: Some(entity.display_name.clone()),
-                        body_text: format!(
-                            "{} is a named {} mentioned in this artifact.",
-                            entity.display_name, entity.entity_type
+                        body_text: canonical_entity_body_text(
+                            &entity.display_name,
+                            &entity.entity_type,
+                            entity.description.as_deref(),
                         ),
                         object_json: crate::storage::EntityObjectJson {
                             entity_type: entity.entity_type.clone(),

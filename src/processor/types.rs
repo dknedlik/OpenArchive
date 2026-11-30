@@ -47,6 +47,8 @@ pub struct EntityOutput {
     pub entity_key: String,
     pub display_name: String,
     pub entity_type: String,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -312,3 +312,36 @@ pub trait CrossArtifactReadStore: Send + Sync {
         limit: usize,
     ) -> StorageResult<Vec<DerivedObjectSearchResult>>;
 }
+
+pub(crate) fn format_derived_object_snippet(
+    title: Option<&str>,
+    body_text: Option<&str>,
+    fallback: &str,
+) -> String {
+    const MAX_LEN: usize = 240;
+    let clean = |value: Option<&str>| -> Option<String> {
+        let compact = value?.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact.is_empty() {
+            None
+        } else {
+            Some(compact)
+        }
+    };
+    let combined = match (clean(title), clean(body_text)) {
+        (Some(title), Some(body)) if !title.eq_ignore_ascii_case(&body) => {
+            format!("{title}: {body}")
+        }
+        (Some(title), _) => title,
+        (None, Some(body)) => body,
+        (None, None) => fallback.to_string(),
+    };
+    if combined.len() <= MAX_LEN {
+        combined
+    } else {
+        let mut end = MAX_LEN;
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &combined[..end])
+    }
+}

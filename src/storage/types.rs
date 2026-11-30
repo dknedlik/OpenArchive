@@ -1740,6 +1740,8 @@ pub struct CandidateEntity {
     pub entity_key: String,
     pub display_name: String,
     pub entity_type: String,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]

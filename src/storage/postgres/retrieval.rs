@@ -332,7 +332,13 @@ pub fn search_candidates(
                     d.derived_object_id AS match_record_id,
                     'derived_object' AS match_kind,
                     d.derived_object_type AS derived_object_type,
-                    COALESCE(d.title, d.body_text, '') AS snippet,
+                    CASE
+                        WHEN NULLIF(btrim(COALESCE(d.title, '')), '') IS NOT NULL
+                         AND NULLIF(btrim(COALESCE(d.body_text, '')), '') IS NOT NULL
+                         AND lower(btrim(d.title)) <> lower(btrim(d.body_text))
+                        THEN btrim(d.title) || ': ' || left(btrim(d.body_text), 220)
+                        ELSE COALESCE(NULLIF(btrim(d.title), ''), left(btrim(COALESCE(d.body_text, '')), 240), '')
+                    END AS snippet,
                     360 + GREATEST(0, FLOOR(ts_rank_cd(d.search_tsv, {tsquery}) * 100)::int) AS score_hint,
                     to_char(a.started_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS started_at,
                     to_char(a.ended_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS ended_at

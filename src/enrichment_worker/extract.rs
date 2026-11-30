@@ -361,6 +361,7 @@ fn build_extraction_result(
                 entity_key: entity.entity_key.clone(),
                 display_name: entity.display_name.clone(),
                 entity_type: entity.entity_type.clone(),
+                description: entity.description.clone(),
             })
             .collect(),
         relationships: output
@@ -519,6 +520,8 @@ fn merge_entity_output(target: &mut EntityOutput, incoming: &EntityOutput) {
     if incoming.entity_type.len() > target.entity_type.len() {
         target.entity_type = incoming.entity_type.clone();
     }
+    target.description =
+        prefer_richer_optional_text(target.description.take(), incoming.description.clone());
 }
 
 fn merge_relationship_output(target: &mut RelationshipOutput, incoming: &RelationshipOutput) {

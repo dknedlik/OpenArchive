@@ -66,6 +66,7 @@ pub use postgres::{
     PostgresDerivedObjectEmbeddingStore, PostgresEnrichmentJobStore, PostgresImportWriteStore,
     PostgresOperatorStore, PostgresRetrievalReadStore, PostgresWritebackStore,
 };
+pub(crate) use retrieval_read_store::format_derived_object_snippet;
 pub use retrieval_read_store::{
     ArchiveSearchCandidate, ArchiveSearchReadStore, ArtifactDetailDerivedObject,
     ArtifactDetailReadStore, ArtifactDetailRecord, ArtifactDetailSegment, ArtifactDetailView,
