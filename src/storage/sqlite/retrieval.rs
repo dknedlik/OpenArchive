@@ -709,6 +709,12 @@ fn map_derived_object_search_row(
     similarity_score: Option<f32>,
 ) -> rusqlite::Result<DerivedObjectSearchResult> {
     Ok(DerivedObjectSearchResult {
+        object_subtype: match row.get_ref(14)? {
+            rusqlite::types::ValueRef::Text(bytes) => {
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            }
+            _ => None,
+        },
         derived_object_id: row.get(0)?,
         artifact_id: row.get(1)?,
         derived_object_type: parse_derived_object_type(row.get(2)?)?,
@@ -859,6 +865,16 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
             conditions.push("d.derived_object_type = ?".to_string());
             values.push(object_type.as_str().to_string());
         }
+        for (predicate, value) in [
+            ("d.scope_type = ?", filters.scope_type.map(|scope| scope.as_str())),
+            ("d.derived_object_type = 'memory' AND json_extract(d.object_json, '$.memory_type') = ?", filters.memory_type.as_deref()),
+            ("d.derived_object_type = 'entity' AND json_extract(d.object_json, '$.entity_type') = ?", filters.entity_type.as_deref()),
+        ] {
+            if let Some(value) = value {
+                conditions.push(predicate.to_string());
+                values.push(value.to_string());
+            }
+        }
         if let Some(candidate_key) = filters.candidate_key.as_ref() {
             conditions.push("d.candidate_key = ?".to_string());
             values.push(candidate_key.clone());
@@ -878,7 +894,9 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
                     d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                     d.created_at, d.valid_from, d.valid_to,
                     COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
-                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
+                    CASE d.derived_object_type WHEN 'memory' THEN json_extract(d.object_json, '$.memory_type')
+                         WHEN 'entity' THEN json_extract(d.object_json, '$.entity_type') END AS object_subtype
                     {rank_select}
              FROM {from_clause}
              WHERE {where_clause}
@@ -894,7 +912,7 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
             .map_err(|source| db_err(&self.config, source))?;
         let rows = stmt
             .query_map(params_from_iter(values.iter()), |row| {
-                let bm25: Option<f64> = row.get(14)?;
+                let bm25: Option<f64> = row.get(15)?;
                 map_derived_object_search_row(row, bm25.map(|value| (-value) as f32), None)
             })
             .map_err(|source| db_err(&self.config, source))?;
@@ -1089,7 +1107,9 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
                     d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                     d.created_at, d.valid_from, d.valid_to,
                     COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
-                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
+                    CASE d.derived_object_type WHEN 'memory' THEN json_extract(d.object_json, '$.memory_type')
+                         WHEN 'entity' THEN json_extract(d.object_json, '$.entity_type') END AS object_subtype
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.object_status = 'active'
@@ -1128,7 +1148,9 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
                     d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                     d.created_at, d.valid_from, d.valid_to,
                     COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
-                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
+                    CASE d.derived_object_type WHEN 'memory' THEN json_extract(d.object_json, '$.memory_type')
+                         WHEN 'entity' THEN json_extract(d.object_json, '$.entity_type') END AS object_subtype
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.object_status = 'active'
@@ -1166,7 +1188,9 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
                         d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                         d.created_at, d.valid_from, d.valid_to,
                         COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
-                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
+                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
+                        CASE d.derived_object_type WHEN 'memory' THEN json_extract(d.object_json, '$.memory_type')
+                             WHEN 'entity' THEN json_extract(d.object_json, '$.entity_type') END AS object_subtype
                  FROM oa_derived_object d
                  LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE d.derived_object_id = ?1",
@@ -1219,13 +1243,15 @@ impl CrossArtifactReadStore for SqliteRetrievalReadStore {
             let sql = format!(
                 "SELECT derived_object_id, artifact_id, derived_object_type, origin_kind,
                         scope_type, title, body_text, candidate_key, confidence_score,
-                        created_at, valid_from, valid_to, source_timestamp, support_count
+                        created_at, valid_from, valid_to, source_timestamp, support_count, object_subtype
                  FROM (
                      SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                             d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                             d.created_at, d.valid_from, d.valid_to,
                             COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
-                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
+                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
+                            CASE d.derived_object_type WHEN 'memory' THEN json_extract(d.object_json, '$.memory_type')
+                                 WHEN 'entity' THEN json_extract(d.object_json, '$.entity_type') END AS object_subtype
                      FROM oa_derived_object d
                      JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                      WHERE d.object_status = 'active'
@@ -1238,7 +1264,9 @@ impl CrossArtifactReadStore for SqliteRetrievalReadStore {
                             d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                             d.created_at, d.valid_from, d.valid_to,
                             COALESCE(sa.ended_at, sa.started_at, sa.created_at_source, sa.captured_at, d.valid_from, d.created_at) AS source_timestamp,
-                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
+                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
+                            CASE d.derived_object_type WHEN 'memory' THEN json_extract(d.object_json, '$.memory_type')
+                                 WHEN 'entity' THEN json_extract(d.object_json, '$.entity_type') END AS object_subtype
                      FROM oa_derived_object d
                      JOIN oa_object_support s ON s.derived_object_id = d.derived_object_id
                      JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id
@@ -1268,7 +1296,9 @@ impl CrossArtifactReadStore for SqliteRetrievalReadStore {
                         d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                         d.created_at, d.valid_from, d.valid_to,
                         COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
-                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count
+                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
+                        CASE d.derived_object_type WHEN 'memory' THEN json_extract(d.object_json, '$.memory_type')
+                             WHEN 'entity' THEN json_extract(d.object_json, '$.entity_type') END AS object_subtype
                  FROM oa_derived_object d
                  LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE {}
@@ -1426,5 +1456,185 @@ mod fts5_helper_tests {
         assert_eq!(fts5_bm25_score_bonus(1.5), 0);
         assert_eq!(fts5_bm25_score_bonus(f64::NAN), 0);
         assert_eq!(fts5_bm25_score_bonus(f64::INFINITY), 0);
+    }
+}
+
+#[cfg(test)]
+mod object_search_tests {
+    use super::*;
+    use crate::config::SqliteConfig;
+    use crate::storage::ScopeType;
+
+    #[test]
+    fn structured_search_and_lookup_project_only_the_matching_object_subtype() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = SqliteConfig {
+            path: directory.path().join("archive.sqlite"),
+            busy_timeout: std::time::Duration::from_secs(1),
+        };
+        crate::migrations::sqlite::migrate(&config).unwrap();
+        let connection = open_connection(&config).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO oa_artifact (artifact_id, artifact_class, source_type,
+                     artifact_status, enrichment_status, source_conversation_hash,
+                     content_hash_version, content_facets_json, normalization_version)
+                 VALUES ('art', 'document', 'text_file', 'normalized', 'completed',
+                     'hash', 'v1', '{}', 'v1'),
+                        ('other', 'document', 'text_file', 'normalized', 'completed',
+                     'other-hash', 'v1', '{}', 'v1');
+                 INSERT INTO oa_derivation_run (derivation_run_id, run_type, pipeline_name,
+                     pipeline_version, run_status, input_scope_type, input_scope_json)
+                 VALUES ('run', 'agent_contributed', 'test', 'v1', 'completed', 'artifact', '{}');",
+            )
+            .unwrap();
+        for (id, artifact, kind, scope, status, metadata) in [
+            (
+                "decision",
+                Some("art"),
+                "memory",
+                "segment",
+                "active",
+                serde_json::json!({"memory_type":"decision", "candidate_key":"key"}),
+            ),
+            (
+                "preference",
+                Some("art"),
+                "memory",
+                "artifact",
+                "active",
+                serde_json::json!({"memory_type":"preference", "entity_type":"person"}),
+            ),
+            (
+                "retired",
+                Some("art"),
+                "memory",
+                "segment",
+                "superseded",
+                serde_json::json!({"memory_type":"decision"}),
+            ),
+            (
+                "person",
+                None,
+                "entity",
+                "global",
+                "active",
+                serde_json::json!({"entity_type":"person", "memory_type":"decision", "candidate_key":"key"}),
+            ),
+            (
+                "legacy",
+                None,
+                "entity",
+                "global",
+                "active",
+                serde_json::json!({}),
+            ),
+            (
+                "numeric_subtype",
+                None,
+                "entity",
+                "global",
+                "active",
+                serde_json::json!({"entity_type": 42}),
+            ),
+            (
+                "summary",
+                None,
+                "summary",
+                "global",
+                "active",
+                serde_json::json!({"memory_type":"decision", "entity_type":"person"}),
+            ),
+        ] {
+            connection.execute(
+                "INSERT INTO oa_derived_object (derived_object_id, artifact_id, derivation_run_id,
+                     derived_object_type, origin_kind, object_status, scope_type, scope_id, title, object_json)
+                 VALUES (?1, ?2, 'run', ?3, 'inferred', ?4, ?5, ?1, 'Research', ?6)",
+                rusqlite::params![id, artifact, kind, status, scope, metadata.to_string()],
+            ).unwrap();
+        }
+        connection.execute(
+            "INSERT INTO oa_object_support (support_id, derived_object_id, artifact_id, derivation_run_id, origin_kind)
+             VALUES ('support', 'person', 'art', 'run', 'inferred')",
+            [],
+        ).unwrap();
+
+        let store = SqliteRetrievalReadStore::new(config);
+        let results = store
+            .search_objects(
+                &ObjectSearchFilters {
+                    query: Some("Research".into()),
+                    scope_type: Some(ScopeType::Segment),
+                    memory_type: Some("decision".into()),
+                    candidate_key: Some("key".into()),
+                    artifact_id: Some("art".into()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].derived_object_id, "decision");
+        assert_eq!(results[0].object_subtype.as_deref(), Some("decision"));
+        assert!(results[0].score.is_some());
+
+        let results = store
+            .search_objects(
+                &ObjectSearchFilters {
+                    scope_type: Some(ScopeType::Global),
+                    entity_type: Some("person".into()),
+                    artifact_id: Some("art".into()),
+                    ..Default::default()
+                },
+                10,
+            )
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].derived_object_id, "person");
+        assert_eq!(results[0].object_subtype.as_deref(), Some("person"));
+        assert_eq!(results[0].score, None);
+        assert!(store
+            .search_objects(
+                &ObjectSearchFilters {
+                    memory_type: Some("decision".into()),
+                    scope_type: Some(ScopeType::Global),
+                    ..Default::default()
+                },
+                10
+            )
+            .unwrap()
+            .is_empty());
+
+        for (id, expected) in [
+            ("person", Some("person")),
+            ("legacy", None),
+            ("numeric_subtype", None),
+            ("summary", None),
+        ] {
+            let result = DerivedObjectLookupStore::load_object_by_id(&store, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.object_subtype.as_deref(), expected);
+        }
+
+        let ids = ["person".into(), "decision".into(), "retired".into()];
+        for results in [
+            store.load_active_objects_by_ids(&ids).unwrap(),
+            store
+                .load_active_objects_by_ids_for_artifact(&ids, "art")
+                .unwrap(),
+            store
+                .find_related_by_candidate_keys(None, None, &["key".into()], 10)
+                .unwrap(),
+            store
+                .find_related_by_candidate_keys(Some("other"), None, &["key".into()], 10)
+                .unwrap(),
+        ] {
+            let subtypes: Vec<_> = results
+                .iter()
+                .map(|result| result.object_subtype.as_deref())
+                .collect();
+            assert_eq!(subtypes, [Some("decision"), Some("person")]);
+        }
     }
 }

@@ -46,6 +46,9 @@ const ARTIFACT_MEMBERSHIP: &str = "(d.artifact_id = :artifact_id OR EXISTS (
         WHERE s.derived_object_id = d.derived_object_id AND s.artifact_id = :artifact_id
     ))";
 const OBJECT_FILTERS: &str = "(:object_type IS NULL OR d.derived_object_type = :object_type)
+     AND (:scope_type IS NULL OR d.scope_type = :scope_type)
+     AND (:memory_type IS NULL OR (d.derived_object_type = 'memory' AND JSON_VALUE(d.object_json, '$.memory_type') = :memory_type))
+     AND (:entity_type IS NULL OR (d.derived_object_type = 'entity' AND JSON_VALUE(d.object_json, '$.entity_type') = :entity_type))
      AND (:candidate_key IS NULL OR d.candidate_key = :candidate_key)
      AND (:artifact_id IS NULL OR (d.artifact_id = :artifact_id OR EXISTS (
          SELECT 1 FROM oa_object_support s
@@ -110,7 +113,9 @@ fn object_projection(artifact_id: &str) -> String {
         "d.derived_object_id, {artifact_id} AS artifact_id, d.derived_object_type,
          d.origin_kind, d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
          {} AS created_at, {} AS valid_from, {} AS valid_to, {} AS source_timestamp,
-         (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count",
+         (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
+         CASE d.derived_object_type WHEN 'memory' THEN JSON_VALUE(d.object_json, '$.memory_type')
+              WHEN 'entity' THEN JSON_VALUE(d.object_json, '$.entity_type') END AS object_subtype",
         utc("d.created_at"),
         utc("d.valid_from"),
         utc("d.valid_to"),
@@ -125,6 +130,7 @@ fn decode_object(
 ) -> StorageResult<DerivedObjectSearchResult> {
     let artifact_id: Option<String> = get(row, 1)?;
     Ok(DerivedObjectSearchResult {
+        object_subtype: get(row, 14)?,
         derived_object_id: get(row, 0)?,
         derived_object_type: object_type(get(row, 2)?, artifact_id.as_deref())?,
         origin_kind: origin_kind(get(row, 3)?)?,
@@ -580,7 +586,7 @@ const EMBEDDING_JOIN: &str =
     "JOIN oa_derived_object_embedding e ON e.derived_object_id = d.derived_object_id";
 
 fn decode_similarity(row: &Row) -> StorageResult<DerivedObjectSearchResult> {
-    let similarity = get::<Option<f64>>(row, 14)?.map(|distance| (1.0 - distance).max(0.0) as f32);
+    let similarity = get::<Option<f64>>(row, 15)?.map(|distance| (1.0 - distance).max(0.0) as f32);
     decode_object(row, similarity, similarity)
 }
 
@@ -705,8 +711,12 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
             return Ok(Vec::new());
         }
         let object_type = filters.object_type.map(|value| value.as_str());
+        let scope_type = filters.scope_type.map(|value| value.as_str());
         let mut binds: Vec<(&str, &dyn ToDbValue)> = vec![
             ("object_type", &object_type),
+            ("scope_type", &scope_type),
+            ("memory_type", &filters.memory_type),
+            ("entity_type", &filters.entity_type),
             ("candidate_key", &filters.candidate_key),
             ("artifact_id", &filters.artifact_id),
             ("row_limit", &limit),
@@ -735,7 +745,7 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
         );
         let conn = db::connect(&self.config)?;
         query(&conn, &sql, &binds, "search derived objects", |row| {
-            decode_object(row, get(row, 14)?, None)
+            decode_object(row, get(row, 15)?, None)
         })
     }
 
@@ -751,6 +761,7 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
         let limit = sql_limit(limit)?;
         let vector = Vector::Dense(VectorData::Float32(query_embedding.to_vec()));
         let object_type = filters.object_type.map(|value| value.as_str());
+        let scope_type = filters.scope_type.map(|value| value.as_str());
         let sql = format!(
             "SELECT {}, {DISTANCE} AS distance
              FROM {OBJECT_FROM} {EMBEDDING_JOIN}
@@ -765,6 +776,9 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
             &[
                 ("vec", &vector),
                 ("object_type", &object_type),
+                ("scope_type", &scope_type),
+                ("memory_type", &filters.memory_type),
+                ("entity_type", &filters.entity_type),
                 ("candidate_key", &filters.candidate_key),
                 ("artifact_id", &filters.artifact_id),
                 ("row_limit", &limit),

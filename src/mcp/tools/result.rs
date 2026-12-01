@@ -35,7 +35,7 @@ pub(in crate::mcp) fn tool_success(value: Value) -> Value {
 /// always available on `structuredContent`, so dropping the text duplicate
 /// keeps the JSON-RPC frame from doubling for large results (e.g. `get_related`
 /// neighbours that include long `body_text` fields).
-const MAX_INLINE_PAYLOAD_TEXT_BYTES: usize = 32 * 1024;
+const MAX_INLINE_PAYLOAD_TEXT_BYTES: usize = 64 * 1024;
 
 fn render_tool_result_text(value: &Value, summary: &str) -> String {
     if should_include_payload_text(value) {

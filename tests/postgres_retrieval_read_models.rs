@@ -6,8 +6,10 @@ mod fixtures;
 use open_archive::config::PostgresConfig;
 use open_archive::migrations;
 use open_archive::storage::{
-    ArchiveSearchReadStore, ArtifactDetailReadStore, ImportWriteStore, PostgresImportWriteStore,
-    PostgresRetrievalReadStore, SearchCandidateKind,
+    ArchiveSearchReadStore, ArtifactDetailReadStore, DerivedObjectEmbeddingStore,
+    DerivedObjectSearchStore, DerivedObjectType, ImportWriteStore, NewDerivedObjectEmbedding,
+    ObjectSearchFilters, PostgresDerivedObjectEmbeddingStore, PostgresImportWriteStore,
+    PostgresRetrievalReadStore, ScopeType, SearchCandidateKind,
 };
 use postgres::NoTls;
 use std::sync::OnceLock;
@@ -106,6 +108,54 @@ fn postgres_retrieval_read_models_load_search_detail_and_context_material() {
     assert!(search_hits
         .iter()
         .any(|hit| hit.artifact_id.as_deref() == Some(artifact_id.as_str())));
+
+    let filters = ObjectSearchFilters {
+        query: Some("retrieval".into()),
+        scope_type: Some(ScopeType::Artifact),
+        memory_type: Some("personal_fact".into()),
+        artifact_id: Some(artifact_id.clone()),
+        ..Default::default()
+    };
+    let memory_id = format!("derived-memory-{artifact_id}");
+    let lexical = read_store.search_objects(&filters, 10).unwrap();
+    assert_eq!(lexical.len(), 1);
+    assert_eq!(lexical[0].derived_object_id, memory_id);
+    assert_eq!(lexical[0].object_subtype.as_deref(), Some("personal_fact"));
+
+    let mut vector = vec![0.0; 3072];
+    vector[0] = 1.0;
+    PostgresDerivedObjectEmbeddingStore::new(harness.0.clone())
+        .upsert_embeddings(&[NewDerivedObjectEmbedding {
+            derived_object_id: memory_id.clone(),
+            artifact_id: Some(artifact_id.clone()),
+            scope_type: ScopeType::Artifact,
+            derived_object_type: DerivedObjectType::Memory,
+            provider_name: "test".into(),
+            model_name: "test".into(),
+            content_text_hash: memory_id.clone(),
+            embedding: vector.clone(),
+        }])
+        .unwrap();
+    let semantic = read_store
+        .search_objects_by_embedding(&filters, &vector, 10)
+        .unwrap();
+    assert_eq!(semantic.len(), 1);
+    assert_eq!(semantic[0].derived_object_id, memory_id);
+    assert_eq!(semantic[0].object_subtype, lexical[0].object_subtype);
+    assert!((semantic[0].similarity_score.unwrap() - 1.0).abs() < 1e-6);
+
+    let wrong_subtype = ObjectSearchFilters {
+        memory_type: Some("preference".into()),
+        ..filters
+    };
+    assert!(read_store
+        .search_objects(&wrong_subtype, 10)
+        .unwrap()
+        .is_empty());
+    assert!(read_store
+        .search_objects_by_embedding(&wrong_subtype, &vector, 10)
+        .unwrap()
+        .is_empty());
 
     let detail = read_store
         .load_artifact_detail(&artifact_id, true)

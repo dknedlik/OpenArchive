@@ -295,6 +295,9 @@ fn search_filter(filters: &ObjectSearchFilters) -> Option<Value> {
     if let Some(object_type) = filters.object_type {
         must.push(match_filter("derived_object_type", object_type.as_str()));
     }
+    if let Some(scope_type) = filters.scope_type {
+        must.push(match_filter("scope_type", scope_type.as_str()));
+    }
     if let Some(artifact_id) = filters.artifact_id.as_deref() {
         // Include global canonical objects (such as entities) so relational
         // hydration can check `oa_object_support` membership for `artifact_id`.
@@ -411,4 +414,41 @@ struct SearchPoint {
 #[derive(Debug, Deserialize)]
 struct SearchPayload {
     derived_object_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::ScopeType;
+
+    #[test]
+    fn scope_and_type_are_required_alongside_artifact_membership() {
+        let filters = ObjectSearchFilters {
+            object_type: Some(DerivedObjectType::Entity),
+            scope_type: Some(ScopeType::Global),
+            artifact_id: Some("artifact-1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            search_filter(&filters),
+            Some(json!({
+                "must": [
+                    match_filter("derived_object_type", "entity"),
+                    match_filter("scope_type", "global"),
+                    {"should": [
+                        match_filter("artifact_id", "artifact-1"),
+                        match_filter("scope_type", "global")
+                    ]}
+                ]
+            }))
+        );
+        assert_eq!(
+            search_filter(&ObjectSearchFilters {
+                scope_type: Some(ScopeType::Segment),
+                ..Default::default()
+            }),
+            Some(json!({"must": [match_filter("scope_type", "segment")]}))
+        );
+        assert_eq!(search_filter(&ObjectSearchFilters::default()), None);
+    }
 }

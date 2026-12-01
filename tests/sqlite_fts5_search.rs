@@ -358,9 +358,7 @@ fn search_objects_multi_token_query_uses_fts5_or_semantics() {
         .search_objects(
             &ObjectSearchFilters {
                 query: Some("dressage horse training".to_string()),
-                object_type: None,
-                candidate_key: None,
-                artifact_id: None,
+                ..Default::default()
             },
             20,
         )
@@ -412,10 +410,7 @@ fn search_objects_without_query_falls_back_to_confidence_order() {
     let results = store
         .search_objects(
             &ObjectSearchFilters {
-                query: None,
-                object_type: None,
-                candidate_key: None,
-                artifact_id: None,
+                ..Default::default()
             },
             20,
         )

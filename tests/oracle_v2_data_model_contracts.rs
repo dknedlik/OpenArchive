@@ -852,8 +852,7 @@ fn global_entities_and_summary_classifications_searchable_via_oracle_search_and_
             &ObjectSearchFilters {
                 query: Some("Hyperion".to_string()),
                 object_type: Some(DerivedObjectType::Entity),
-                candidate_key: None,
-                artifact_id: None,
+                ..Default::default()
             },
             10,
         )
@@ -869,8 +868,7 @@ fn global_entities_and_summary_classifications_searchable_via_oracle_search_and_
             &ObjectSearchFilters {
                 query: Some("neuroscience".to_string()),
                 object_type: Some(DerivedObjectType::Summary),
-                candidate_key: None,
-                artifact_id: None,
+                ..Default::default()
             },
             10,
         )
@@ -1620,6 +1618,8 @@ fn native_vectors_find_supported_global_entities_and_apply_exclusions() {
             &ObjectSearchFilters {
                 object_type: Some(DerivedObjectType::Entity),
                 artifact_id: Some(art_a.clone()),
+                scope_type: Some(ScopeType::Global),
+                entity_type: Some("concept".into()),
                 ..Default::default()
             },
             &query,
@@ -1629,6 +1629,19 @@ fn native_vectors_find_supported_global_entities_and_apply_exclusions() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].derived_object_id, "supported-entity");
     assert_eq!(hits[0].artifact_id, None);
+    assert_eq!(hits[0].object_subtype.as_deref(), Some("concept"));
+    let wrong_subtype = store
+        .search_objects_by_embedding(
+            &ObjectSearchFilters {
+                scope_type: Some(ScopeType::Global),
+                entity_type: Some("person".into()),
+                ..Default::default()
+            },
+            &query,
+            10,
+        )
+        .expect("filter native vector results by entity subtype");
+    assert!(wrong_subtype.is_empty());
     assert_eq!(hits[0].score, hits[0].similarity_score);
     assert!((hits[0].similarity_score.unwrap() - 1.0).abs() < 1e-6);
 

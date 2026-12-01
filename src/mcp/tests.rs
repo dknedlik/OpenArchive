@@ -1036,6 +1036,10 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
                 },
                 derived_object_type: kind,
                 origin_kind: crate::storage::OriginKind::Inferred,
+                object_subtype: filters
+                    .memory_type
+                    .clone()
+                    .or_else(|| filters.entity_type.clone()),
                 scope_type: if kind == crate::storage::DerivedObjectType::Entity {
                     crate::storage::ScopeType::Global
                 } else {
@@ -1057,8 +1061,24 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
             if filters.query.as_deref() == Some("Rust entities") {
                 results.push(crate::storage::DerivedObjectSearchResult {
                     derived_object_id: "obj-entity-2".to_string(),
-                    ..primary
+                    ..primary.clone()
                 });
+            }
+            if kind == crate::storage::DerivedObjectType::Summary {
+                results.extend([
+                    crate::storage::DerivedObjectSearchResult {
+                        derived_object_id: "global-summary".into(),
+                        scope_type: crate::storage::ScopeType::Global,
+                        artifact_id: None,
+                        ..primary.clone()
+                    },
+                    crate::storage::DerivedObjectSearchResult {
+                        derived_object_id: "dossier".into(),
+                        scope_type: crate::storage::ScopeType::Global,
+                        artifact_id: None,
+                        ..primary
+                    },
+                ]);
             }
             Ok(results)
         }
@@ -1078,7 +1098,7 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
             _include_inactive: bool,
             _limit: usize,
         ) -> crate::error::StorageResult<Vec<crate::storage::GraphRelatedEntry>> {
-            Ok(vec![crate::storage::GraphRelatedEntry {
+            let memory = crate::storage::GraphRelatedEntry {
                 canonical_living_dossier: false,
                 archive_link_id: Some("link-1".to_string()),
                 direction: Some(crate::storage::LinkDirection::Incoming),
@@ -1096,7 +1116,19 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
                 valid_from: None,
                 valid_to: None,
                 invalidated_at: None,
-            }])
+            };
+            let dossier = crate::storage::GraphRelatedEntry {
+                canonical_living_dossier: true,
+                archive_link_id: Some("link-dossier".into()),
+                derived_object_id: "dossier".into(),
+                artifact_id: None,
+                derived_object_type: crate::storage::DerivedObjectType::Summary,
+                title: Some("Current Rust".into()),
+                body_text: Some("🦀".repeat(4200)),
+                predicate: Some("living_dossier".into()),
+                ..memory.clone()
+            };
+            Ok(vec![memory, dossier])
         }
 
         fn load_object_by_id(
@@ -1142,8 +1174,8 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
 
     let assert_excerpts = |response: &Value, summary: &str, paths: &[&str]| {
         let text = response["content"][0]["text"].as_str().unwrap();
-        let (heading, payload) = text.split_once('\n').unwrap();
-        assert!(heading.starts_with(summary), "{heading}");
+        let (_, payload) = text.split_once(summary).unwrap();
+        let (_, payload) = payload.split_once('\n').unwrap();
         let payload: Value = serde_json::from_str(payload).unwrap();
         for path in paths {
             let body = response["structuredContent"].pointer(path).unwrap();
@@ -1228,8 +1260,142 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
         &[
             "/entities/0/body_text",
             "/memories/0/body_text",
-            "/summaries/0/body_text",
             "/links/0/body_text",
         ],
     );
+
+    for (response, path, prefix) in [
+        (
+            &entity_resp,
+            "/living_dossier/body_text",
+            "Living dossier — Current Rust\n",
+        ),
+        (
+            &topic_resp,
+            "/living_dossiers/0/body_text",
+            "Living dossiers\n\nLiving dossier — Current Rust\n",
+        ),
+    ] {
+        let body = response["structuredContent"]
+            .pointer(path)
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(body, format!("{}…", "🦀".repeat(4096)));
+        assert!(response["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{prefix}{body}")));
+    }
+    assert_eq!(
+        topic_resp["structuredContent"]["living_dossiers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let summaries = topic_resp["structuredContent"]["summaries"]
+        .as_array()
+        .unwrap();
+    assert_eq!(summaries.len(), 2);
+    for summary in summaries {
+        let expected = if summary["scope_type"] == "global" {
+            2000
+        } else {
+            513
+        };
+        assert_eq!(
+            summary["body_text"].as_str().unwrap().chars().count(),
+            expected
+        );
+    }
+
+    for (arguments, kind, subtype) in [
+        (json!({"memory_type":"pref"}), "memory", "preference"),
+        (
+            json!({"entity_type":"tool", "scope_type":"global"}),
+            "entity",
+            "technology",
+        ),
+    ] {
+        let result = call_tool(&app, json!({"name":"search_objects","arguments":arguments}));
+        let first = &result["structuredContent"]["results"][0];
+        assert_eq!(first["derived_object_type"], kind);
+        assert_eq!(first["object_subtype"], subtype);
+        assert_eq!(first["body_text"].as_str().unwrap().chars().count(), 2000);
+    }
+    let summaries = call_tool(
+        &app,
+        json!({"name":"search_objects","arguments":{"object_type":"summary"}}),
+    );
+    assert!(summaries["structuredContent"]["results"][0]
+        .get("object_subtype")
+        .is_none());
+}
+
+#[test]
+fn search_objects_schema_and_validation_cover_structured_filters() {
+    let defs = super::tools::tool_definitions();
+    let search = defs
+        .iter()
+        .find(|def| def["name"] == "search_objects")
+        .unwrap();
+    let properties = &search["inputSchema"]["properties"];
+    assert_eq!(
+        properties["scope_type"]["enum"],
+        json!(["artifact", "segment", "global"])
+    );
+    assert_eq!(
+        properties["memory_type"]["enum"],
+        json!(crate::storage::CANONICAL_MEMORY_TYPES)
+    );
+    assert_eq!(
+        properties["entity_type"]["enum"],
+        json!(crate::storage::CANONICAL_ENTITY_TYPES)
+    );
+    let app = test_app();
+    for arguments in [
+        json!({"scope_type":"unknown"}),
+        json!({"scope_type":true}),
+        json!({"memory_type":"decision", "object_type":false}),
+        json!({"memory_type":"unknown"}),
+        json!({"entity_type":"unknown"}),
+        json!({"memory_type":"decision", "entity_type":"person"}),
+        json!({"memory_type":"decision", "object_type":"summary"}),
+        json!({"entity_type":"person", "object_type":"memory"}),
+    ] {
+        let result = call_tool(&app, json!({"name":"search_objects","arguments":arguments}));
+        assert_eq!(
+            result["structuredContent"]["code"], "invalid_params",
+            "{arguments}"
+        );
+    }
+}
+
+#[test]
+fn initialize_advertises_retrieval_and_writeback_guidance_on_supported_versions() {
+    let app = test_app();
+    for version in super::server::SUPPORTED_VERSIONS {
+        let response = super::server::dispatch(&app, json!(1), "initialize", None, version);
+        assert_eq!(response["result"]["protocolVersion"], *version);
+        let instructions = response["result"]["instructions"].as_str().unwrap();
+        for term in [
+            "get_entity_context",
+            "get_topic_context",
+            "search_objects",
+            "scope_type",
+            "memory_type",
+            "entity_type",
+            "get_artifact",
+            "include_segments",
+            "search_archive",
+            "store_memory",
+            "store_entity",
+            "link_objects",
+            "update_object",
+            "supersedes_object_id",
+        ] {
+            assert!(instructions.contains(term), "missing {term} for {version}");
+        }
+    }
 }

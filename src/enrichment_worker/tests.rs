@@ -49,6 +49,7 @@ fn sample_match(
         artifact_id: artifact_id.map(ToOwned::to_owned),
         derived_object_type: obj_type,
         origin_kind: OriginKind::Inferred,
+        object_subtype: None,
         scope_type: if artifact_id.is_some() {
             ScopeType::Artifact
         } else {

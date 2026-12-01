@@ -62,6 +62,8 @@ pub struct TopicContextResponse {
     pub entities: Vec<DerivedObjectSearchResult>,
     pub memories: Vec<DerivedObjectSearchResult>,
     pub summaries: Vec<DerivedObjectSearchResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub living_dossiers: Vec<GraphRelatedEntry>,
     pub links: Vec<GraphRelatedEntry>,
     pub supporting_artifacts: Vec<SupportingArtifactSummary>,
 }
@@ -101,10 +103,9 @@ impl SubjectContextService {
             self.object_search
                 .search(
                     ObjectSearchFilters {
-                        query: None,
                         object_type: Some(DerivedObjectType::Entity),
                         candidate_key: Some(key.into()),
-                        artifact_id: None,
+                        ..Default::default()
                     },
                     5,
                 )?
@@ -120,8 +121,7 @@ impl SubjectContextService {
                 ObjectSearchFilters {
                     query: Some(q.into()),
                     object_type: Some(DerivedObjectType::Entity),
-                    candidate_key: None,
-                    artifact_id: None,
+                    ..Default::default()
                 },
                 5,
             )?;
@@ -190,6 +190,7 @@ impl SubjectContextService {
                 entities: vec![],
                 memories: vec![],
                 summaries: vec![],
+                living_dossiers: vec![],
                 links: vec![],
                 supporting_artifacts: vec![],
             });
@@ -199,8 +200,7 @@ impl SubjectContextService {
                 ObjectSearchFilters {
                     query: Some(topic.clone()),
                     object_type: Some(kind),
-                    candidate_key: None,
-                    artifact_id: None,
+                    ..Default::default()
                 },
                 limit,
             )
@@ -210,31 +210,39 @@ impl SubjectContextService {
             .take(10)
             .collect::<Vec<_>>();
         let memories = search(DerivedObjectType::Memory)?;
-        let summaries = search(DerivedObjectType::Summary)?
+        let mut summaries = search(DerivedObjectType::Summary)?
             .into_iter()
             .take(10)
             .collect::<Vec<_>>();
         let mut links = Vec::new();
         let mut seen = HashSet::new();
-        for e in entities.iter().take(3) {
+        let mut living_dossiers = Vec::new();
+        let mut dossier_ids = HashSet::new();
+        let dossier_limit = 5.min(limit);
+        for (index, entity) in entities.iter().take(5).enumerate() {
             for edge in self
                 .store
-                .get_related_objects(&e.derived_object_id, false, 15)?
+                .get_related_objects(&entity.derived_object_id, false, 15)?
             {
-                let key = edge.archive_link_id.clone().unwrap_or_else(|| {
-                    format!("{}:{}", edge.relation_kind, edge.derived_object_id)
-                });
-                if seen.insert(key) {
-                    links.push(edge);
-                    if links.len() >= limit {
-                        break;
+                if edge.derived_object_type == DerivedObjectType::Summary
+                    && edge.canonical_living_dossier
+                {
+                    if living_dossiers.len() < dossier_limit
+                        && dossier_ids.insert(edge.derived_object_id.clone())
+                    {
+                        living_dossiers.push(edge);
+                    }
+                } else if index < 3 && links.len() < limit {
+                    let key = edge.archive_link_id.clone().unwrap_or_else(|| {
+                        format!("{}:{}", edge.relation_kind, edge.derived_object_id)
+                    });
+                    if seen.insert(key) {
+                        links.push(edge);
                     }
                 }
             }
-            if links.len() >= limit {
-                break;
-            }
         }
+        summaries.retain(|summary| !dossier_ids.contains(&summary.derived_object_id));
         let mut ids = entities
             .iter()
             .chain(&memories)
@@ -244,6 +252,7 @@ impl SubjectContextService {
         ids.extend(
             links
                 .iter()
+                .chain(&living_dossiers)
                 .filter(|l| {
                     l.object_status == crate::storage::ObjectStatus::Active
                         && matches!(
@@ -260,6 +269,7 @@ impl SubjectContextService {
             entities,
             memories,
             summaries,
+            living_dossiers,
             links,
             supporting_artifacts,
         })
@@ -281,6 +291,7 @@ mod tests {
     struct MockSubjectStore {
         objects: Vec<DerivedObjectSearchResult>,
         related: Vec<GraphRelatedEntry>,
+        related_by_entity: std::collections::HashMap<String, Vec<GraphRelatedEntry>>,
         artifacts: Vec<SupportingArtifactSummary>,
     }
 
@@ -332,12 +343,14 @@ mod tests {
 
         fn get_related_objects(
             &self,
-            _derived_object_id: &str,
+            derived_object_id: &str,
             include_inactive: bool,
             limit: usize,
         ) -> StorageResult<Vec<GraphRelatedEntry>> {
             Ok(self
-                .related
+                .related_by_entity
+                .get(derived_object_id)
+                .unwrap_or(&self.related)
                 .iter()
                 .filter(|entry| {
                     include_inactive
@@ -395,6 +408,7 @@ mod tests {
             },
             derived_object_type: kind,
             origin_kind: OriginKind::Inferred,
+            object_subtype: None,
             scope_type: if kind == DerivedObjectType::Entity {
                 ScopeType::Global
             } else {
@@ -500,6 +514,7 @@ mod tests {
                     ArchiveLinkType::DependsOn,
                 ),
             ],
+            related_by_entity: Default::default(),
             artifacts: vec![
                 SupportingArtifactSummary {
                     artifact_id: "art-1".to_string(),
@@ -595,5 +610,101 @@ mod tests {
         // Active links are deduplicated across the two matched entities.
         assert_eq!(ctx.links.len(), 3);
         assert_eq!(ctx.supporting_artifacts.len(), 2);
+    }
+
+    #[test]
+    fn topic_dossiers_have_an_independent_cap_and_include_provenance() {
+        let mut store = sample_store();
+        let fixture = Arc::get_mut(&mut store).unwrap();
+        fixture.objects.extend((3..=6).map(|index| {
+            sample_object(
+                &format!("ent-{index}"),
+                DerivedObjectType::Entity,
+                "OpenArchive",
+                None,
+            )
+        }));
+        let dossier = |id: &str| GraphRelatedEntry {
+            canonical_living_dossier: true,
+            ..sample_related(
+                id,
+                id,
+                DerivedObjectType::Summary,
+                ObjectStatus::Active,
+                ArchiveLinkType::About,
+            )
+        };
+        fixture.related_by_entity.insert(
+            "ent-4".into(),
+            vec![
+                dossier("sum-1"),
+                dossier("unique-dossier"),
+                sample_related(
+                    "fourth-link",
+                    "fourth-memory",
+                    DerivedObjectType::Memory,
+                    ObjectStatus::Active,
+                    ArchiveLinkType::About,
+                ),
+            ],
+        );
+        fixture.related_by_entity.insert(
+            "ent-5".into(),
+            vec![
+                dossier("unique-dossier"),
+                dossier("fifth-dossier"),
+                dossier("fourth-dossier"),
+                dossier("fifth-unique"),
+                dossier("over-cap"),
+            ],
+        );
+        fixture
+            .related_by_entity
+            .insert("ent-6".into(), vec![dossier("sixth-dossier")]);
+        fixture
+            .related
+            .retain(|edge| edge.derived_object_id != "sum-1");
+        fixture.artifacts.push(SupportingArtifactSummary {
+            artifact_id: "art-dossier".into(),
+            supporting_object_ids: vec!["unique-dossier".into()],
+            ..fixture.artifacts[0].clone()
+        });
+
+        let service = SubjectContextService::new(store, None);
+        let response = service
+            .get_topic_context(TopicContextRequest {
+                topic: "OpenArchive".into(),
+                limit: 20,
+            })
+            .unwrap();
+        let ids: Vec<_> = response
+            .living_dossiers
+            .iter()
+            .map(|edge| edge.derived_object_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "sum-1",
+                "unique-dossier",
+                "fifth-dossier",
+                "fourth-dossier",
+                "fifth-unique"
+            ]
+        );
+        assert!(response.summaries.is_empty());
+        assert_eq!(response.links.len(), 2);
+        assert!(response
+            .supporting_artifacts
+            .iter()
+            .any(|artifact| artifact.artifact_id == "art-dossier"));
+
+        let response = service
+            .get_topic_context(TopicContextRequest {
+                topic: "OpenArchive".into(),
+                limit: 4,
+            })
+            .unwrap();
+        assert!(response.living_dossiers.len() <= 4);
     }
 }

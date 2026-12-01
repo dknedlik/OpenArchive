@@ -62,7 +62,7 @@ impl DerivedObjectSearchStore for CompositeDerivedObjectSearchStore {
         let hits = self.vector_store.search_by_embedding(
             filters,
             query_embedding,
-            expanded_vector_limit(limit),
+            object_vector_limit(filters, limit),
         )?;
         let ids = hits
             .iter()
@@ -214,6 +214,21 @@ fn matches_object_filters(
             return false;
         }
     }
+    if filters
+        .scope_type
+        .is_some_and(|scope| result.scope_type != scope)
+    {
+        return false;
+    }
+    if filters.memory_type.as_deref().is_some_and(|subtype| {
+        result.derived_object_type != DerivedObjectType::Memory
+            || result.object_subtype.as_deref() != Some(subtype)
+    }) || filters.entity_type.as_deref().is_some_and(|subtype| {
+        result.derived_object_type != DerivedObjectType::Entity
+            || result.object_subtype.as_deref() != Some(subtype)
+    }) {
+        return false;
+    }
     // Note: `filters.artifact_id` is enforced relationally (including
     // `oa_object_support` for global entities) by `load_active_objects_by_ids_for_artifact`.
     if let Some(candidate_key) = filters.candidate_key.as_deref() {
@@ -224,8 +239,109 @@ fn matches_object_filters(
     true
 }
 
+fn object_vector_limit(filters: &ObjectSearchFilters, limit: usize) -> usize {
+    if filters.memory_type.is_some() || filters.entity_type.is_some() {
+        limit.saturating_mul(10).clamp(50, VECTOR_FETCH_LIMIT_CAP)
+    } else {
+        expanded_vector_limit(limit)
+    }
+}
+
 fn expanded_vector_limit(limit: usize) -> usize {
-    limit
-        .saturating_mul(8)
-        .clamp(limit.max(1), VECTOR_FETCH_LIMIT_CAP)
+    limit.saturating_mul(8).clamp(1, VECTOR_FETCH_LIMIT_CAP)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{OriginKind, ScopeType};
+
+    fn object(
+        id: &str,
+        kind: DerivedObjectType,
+        scope: ScopeType,
+        subtype: Option<&str>,
+    ) -> DerivedObjectSearchResult {
+        DerivedObjectSearchResult {
+            derived_object_id: id.into(),
+            artifact_id: None,
+            derived_object_type: kind,
+            object_subtype: subtype.map(str::to_owned),
+            origin_kind: OriginKind::Inferred,
+            scope_type: scope,
+            title: None,
+            body_text: None,
+            candidate_key: None,
+            confidence_score: None,
+            created_at: None,
+            valid_from: None,
+            valid_to: None,
+            source_timestamp: None,
+            support_count: 0,
+            score: None,
+            similarity_score: None,
+        }
+    }
+
+    #[test]
+    fn vector_hydration_checks_scope_and_both_subtypes_before_limiting() {
+        use DerivedObjectType::{Entity, Memory};
+        use ScopeType::{Artifact, Global, Segment};
+
+        let objects = vec![
+            object("wrong-scope", Memory, Artifact, Some("decision")),
+            object("wrong-subtype", Memory, Segment, Some("preference")),
+            object("missing-subtype", Memory, Segment, None),
+            object("matching-memory", Memory, Segment, Some("decision")),
+            object("wrong-entity", Entity, Global, Some("organization")),
+            object("matching-entity", Entity, Global, Some("person")),
+        ];
+        let hydrate = |filters| {
+            let hits = objects
+                .iter()
+                .map(|object| VectorSearchHit {
+                    derived_object_id: object.derived_object_id.clone(),
+                    score: 0.9,
+                })
+                .collect();
+            hydrate_vector_results(hits, objects.clone(), &filters, 1)
+        };
+        let memories = hydrate(ObjectSearchFilters {
+            scope_type: Some(Segment),
+            memory_type: Some("decision".into()),
+            ..Default::default()
+        });
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].derived_object_id, "matching-memory");
+        assert_eq!(memories[0].similarity_score, Some(0.9));
+
+        let entities = hydrate(ObjectSearchFilters {
+            entity_type: Some("person".into()),
+            ..Default::default()
+        });
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0].derived_object_id, "matching-entity");
+        assert!(!matches_object_filters(
+            &object("wrong-kind", Entity, Global, Some("decision")),
+            &ObjectSearchFilters {
+                memory_type: Some("decision".into()),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn subtype_vector_fetch_has_a_larger_floor_and_a_bounded_ceiling() {
+        let filters = ObjectSearchFilters {
+            memory_type: Some("decision".into()),
+            ..Default::default()
+        };
+        assert_eq!(object_vector_limit(&ObjectSearchFilters::default(), 2), 16);
+        assert_eq!(object_vector_limit(&filters, 2), 50);
+        assert_eq!(object_vector_limit(&filters, 20), 200);
+        assert_eq!(
+            object_vector_limit(&filters, usize::MAX),
+            VECTOR_FETCH_LIMIT_CAP
+        );
+    }
 }

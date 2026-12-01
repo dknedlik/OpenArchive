@@ -72,6 +72,9 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "query": { "type": "string", "description": "Optional query text for lexical and semantic ranking on object title/body." },
                     "object_type": { "type": "string", "enum": ["summary", "memory", "entity"], "description": "Filter by derived object type." },
+                    "scope_type": { "type": "string", "enum": ["artifact", "segment", "global"], "description": "Filter by scope. Use global with object_type summary to search Living Dossiers." },
+                    "memory_type": { "type": "string", "enum": CANONICAL_MEMORY_TYPES, "description": "Filter by memory subtype. Implies object_type memory." },
+                    "entity_type": { "type": "string", "enum": CANONICAL_ENTITY_TYPES, "description": "Filter by entity subtype. Implies object_type entity." },
                     "candidate_key": { "type": "string", "description": "Exact match on the object's candidate key (entity key, memory key)." },
                     "artifact_id": { "type": "string", "description": "Scope results to a single artifact (including canonical entities supported by that artifact)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT_CAP, "description": "Max results, default 20." }
@@ -81,7 +84,7 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_entity_context",
-            "description": "Retrieve cross-artifact context for a canonical entity, including supporting artifacts from oa_object_support and 1-hop typed ArchiveLink neighborhoods (memories, summaries, related entities).",
+            "description": "Retrieve the canonical entity’s living_dossier (current synthesized state across conversations, when consolidated), supporting artifacts, and 1-hop typed ArchiveLink neighborhoods (memories, summaries, related entities).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -101,7 +104,7 @@ pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_topic_context",
-            "description": "Retrieve ranked cross-artifact context for a topic, combining matching canonical entities, memories, summaries, 1-hop typed ArchiveLink neighborhoods, and supporting artifacts.",
+            "description": "Retrieve ranked cross-artifact context for a topic, combining matching canonical entities, living_dossiers, memories, summaries, 1-hop typed ArchiveLink neighborhoods, and supporting artifacts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -778,6 +778,7 @@ fn map_derived_object_search_row(
     let origin_kind_str: String = row.get(3);
     let scope_type_str: String = row.get(4);
     Ok(DerivedObjectSearchResult {
+        object_subtype: row.get(14),
         derived_object_id: derived_object_id.clone(),
         artifact_id,
         derived_object_type: DerivedObjectType::parse(&derived_object_type_str).ok_or_else(
@@ -815,6 +816,33 @@ fn map_derived_object_search_row(
         score,
         similarity_score,
     })
+}
+
+fn append_structured_object_filters<'a>(
+    filters: &'a ObjectSearchFilters,
+    scope: &'a Option<&str>,
+    conditions: &mut Vec<String>,
+    params: &mut Vec<&'a (dyn postgres::types::ToSql + Sync)>,
+) {
+    if let Some(value) = scope {
+        params.push(value);
+        conditions.push(format!("d.scope_type = ${}", params.len()));
+    }
+    for (predicate, value) in [
+        (
+            "d.derived_object_type = 'memory' AND d.object_json->>'memory_type'",
+            filters.memory_type.as_ref(),
+        ),
+        (
+            "d.derived_object_type = 'entity' AND d.object_json->>'entity_type'",
+            filters.entity_type.as_ref(),
+        ),
+    ] {
+        if let Some(value) = value {
+            params.push(value);
+            conditions.push(format!("{predicate} = ${}", params.len()));
+        }
+    }
 }
 
 pub fn search_objects(
@@ -873,13 +901,14 @@ pub fn search_objects(
     if filters.artifact_id.is_some() {
         let idx = next_param;
         params.push(&artifact_id_str);
-        next_param += 1;
         conditions.push(format!(
             "(d.artifact_id = ${idx} OR EXISTS (SELECT 1 FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id AND s.artifact_id = ${idx}))"
         ));
     }
 
-    let limit_idx = next_param;
+    let scope = filters.scope_type.map(|scope| scope.as_str());
+    append_structured_object_filters(filters, &scope, &mut conditions, &mut params);
+    let limit_idx = params.len() + 1;
     params.push(&limit);
 
     let order_by = if let Some(idx) = query_param_idx {
@@ -912,6 +941,8 @@ pub fn search_objects(
                 to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                 to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
                 (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                     WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype,
                 {score_sql} AS score
          FROM oa_derived_object d
          LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
@@ -928,7 +959,7 @@ pub fn search_objects(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let score: Option<f32> = row.get(14);
+        let score: Option<f32> = row.get(15);
         results.push(map_derived_object_search_row(&row, score, None)?);
     }
 
@@ -980,13 +1011,14 @@ pub fn search_objects_by_embedding(
     if filters.artifact_id.is_some() {
         let idx = next_param;
         params.push(&artifact_id_str);
-        next_param += 1;
         conditions.push(format!(
             "(d.artifact_id = ${idx} OR EXISTS (SELECT 1 FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id AND s.artifact_id = ${idx}))"
         ));
     }
 
-    let limit_idx = next_param;
+    let scope = filters.scope_type.map(|scope| scope.as_str());
+    append_structured_object_filters(filters, &scope, &mut conditions, &mut params);
+    let limit_idx = params.len() + 1;
     params.push(&limit);
 
     let sql = format!(
@@ -998,6 +1030,8 @@ pub fn search_objects_by_embedding(
                 to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                 to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
                 (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                     WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype,
                 GREATEST(0::real, (1 - (e.embedding <=> '{embedding_literal}'::vector))::real) AS similarity_score
          FROM oa_derived_object_embedding e
          JOIN oa_derived_object d ON d.derived_object_id = e.derived_object_id
@@ -1014,7 +1048,7 @@ pub fn search_objects_by_embedding(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let similarity: Option<f32> = row.get(14);
+        let similarity: Option<f32> = row.get(15);
         results.push(map_derived_object_search_row(&row, similarity, similarity)?);
     }
 
@@ -1039,7 +1073,9 @@ pub fn load_active_objects_by_ids(
                     to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                     to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                     to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
-                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                    CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                         WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.object_status = 'active'
@@ -1076,7 +1112,9 @@ pub fn load_active_objects_by_ids_for_artifact(
                     to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                     to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                     to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
-                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                    CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                         WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.object_status = 'active'
@@ -1116,7 +1154,9 @@ pub fn load_object_by_id(
                     to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                     to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                     to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
-                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
+                    (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                    CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                         WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype
              FROM oa_derived_object d
              LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE d.derived_object_id = $1",
@@ -1228,7 +1268,7 @@ pub fn find_related_by_candidate_keys(
             .query(
                 "SELECT derived_object_id, artifact_id, derived_object_type, origin_kind,
                         scope_type, title, body_text, candidate_key, confidence_score,
-                        created_at, valid_from, valid_to, source_timestamp, support_count
+                        created_at, valid_from, valid_to, source_timestamp, support_count, object_subtype
                  FROM (
                      SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                             d.scope_type, d.title, d.body_text, d.candidate_key,
@@ -1237,7 +1277,9 @@ pub fn find_related_by_candidate_keys(
                             to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                             to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                             to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
-                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
+                            (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                            CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                                 WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype
                      FROM oa_derived_object d
                      JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                      WHERE d.object_status = 'active'
@@ -1253,7 +1295,9 @@ pub fn find_related_by_candidate_keys(
                             to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                             to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                             to_char(COALESCE(sa.ended_at, sa.started_at, sa.created_at_source, sa.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
-                            (SELECT COUNT(DISTINCT s2.artifact_id) FROM oa_object_support s2 WHERE s2.derived_object_id = d.derived_object_id)::bigint AS support_count
+                            (SELECT COUNT(DISTINCT s2.artifact_id) FROM oa_object_support s2 WHERE s2.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                            CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                                 WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype
                      FROM oa_derived_object d
                      JOIN oa_object_support s ON s.derived_object_id = d.derived_object_id
                      JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id
@@ -1279,7 +1323,9 @@ pub fn find_related_by_candidate_keys(
                         to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                         to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                         to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
-                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count
+                        (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                        CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                             WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype
                  FROM oa_derived_object d
                  LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE d.object_status = 'active'
@@ -1351,6 +1397,8 @@ pub fn find_related_by_embedding(
                 to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
                 to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
                 (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
+                CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
+                     WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype,
                 GREATEST(0::real, (1 - (e.embedding <=> '{embedding_literal}'::vector))::real) AS similarity_score
          FROM oa_derived_object_embedding e
          JOIN oa_derived_object d ON d.derived_object_id = e.derived_object_id
@@ -1367,7 +1415,7 @@ pub fn find_related_by_embedding(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows {
-        let similarity: Option<f32> = row.get(14);
+        let similarity: Option<f32> = row.get(15);
         results.push(map_derived_object_search_row(&row, similarity, similarity)?);
     }
 

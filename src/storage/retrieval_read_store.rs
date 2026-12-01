@@ -110,6 +110,9 @@ pub trait ArtifactDetailReadStore: Send + Sync {
 
 #[derive(Debug, Clone, Default)]
 pub struct ObjectSearchFilters {
+    pub scope_type: Option<ScopeType>,
+    pub memory_type: Option<String>,
+    pub entity_type: Option<String>,
     pub query: Option<String>,
     pub object_type: Option<DerivedObjectType>,
     pub candidate_key: Option<String>,
@@ -119,6 +122,8 @@ pub struct ObjectSearchFilters {
 /// Unified derived-object search, lookup, and cross-artifact relation projection.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DerivedObjectSearchResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_subtype: Option<String>,
     pub derived_object_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact_id: Option<String>,

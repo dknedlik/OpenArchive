@@ -962,8 +962,7 @@ fn global_entities_and_summary_classifications_searchable_via_fts5_and_context_p
             &ObjectSearchFilters {
                 query: Some("Hyperion".to_string()),
                 object_type: Some(DerivedObjectType::Entity),
-                candidate_key: None,
-                artifact_id: None,
+                ..Default::default()
             },
             10,
         )
@@ -979,8 +978,7 @@ fn global_entities_and_summary_classifications_searchable_via_fts5_and_context_p
             &ObjectSearchFilters {
                 query: Some("neuroscience".to_string()),
                 object_type: Some(DerivedObjectType::Summary),
-                candidate_key: None,
-                artifact_id: None,
+                ..Default::default()
             },
             10,
         )

@@ -195,10 +195,8 @@ impl ArchiveSearchService {
         let semantic_results = semantic_store
             .search_objects_by_embedding(
                 &ObjectSearchFilters {
-                    query: None,
                     object_type: filters.object_type,
-                    candidate_key: None,
-                    artifact_id: None,
+                    ..Default::default()
                 },
                 &query_vector,
                 expanded_archive_limit(limit),
@@ -676,6 +674,7 @@ mod tests {
                 artifact_id: Some("artifact-1".to_string()),
                 derived_object_type: DerivedObjectType::Memory,
                 origin_kind: crate::storage::OriginKind::Inferred,
+                object_subtype: None,
                 scope_type: crate::storage::ScopeType::Artifact,
                 title: Some("Lexical".to_string()),
                 body_text: Some("lexical match".to_string()),
@@ -702,6 +701,7 @@ mod tests {
                 artifact_id: Some("artifact-1".to_string()),
                 derived_object_type: DerivedObjectType::Memory,
                 origin_kind: crate::storage::OriginKind::Inferred,
+                object_subtype: None,
                 scope_type: crate::storage::ScopeType::Artifact,
                 title: Some("Semantic".to_string()),
                 body_text: Some("semantic match".to_string()),
@@ -789,6 +789,7 @@ mod tests {
             artifact_id: Some(format!("artifact-{id}")),
             derived_object_type: DerivedObjectType::Memory,
             origin_kind: origin,
+            object_subtype: None,
             scope_type: crate::storage::ScopeType::Artifact,
             title: None,
             body_text: None,
@@ -1141,9 +1142,7 @@ mod tests {
             .search(
                 ObjectSearchFilters {
                     query: Some("memory".to_string()),
-                    object_type: None,
-                    candidate_key: None,
-                    artifact_id: None,
+                    ..Default::default()
                 },
                 10,
             )
@@ -1165,9 +1164,7 @@ mod tests {
             .search(
                 ObjectSearchFilters {
                     query: Some("memory".to_string()),
-                    object_type: None,
-                    candidate_key: None,
-                    artifact_id: None,
+                    ..Default::default()
                 },
                 10,
             )

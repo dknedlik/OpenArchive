@@ -4,7 +4,8 @@ use crate::app::subject_context::{EntityContextRequest, TopicContextRequest};
 use crate::app::{artifact_detail, context_pack, search, ArchiveApplication};
 use crate::storage::types::{ArtifactListFilters, TimelineFilters};
 use crate::storage::{
-    DerivedObjectType, EnrichmentStatus, ObjectSearchFilters, SearchFilters, SourceType,
+    normalize_entity_type, normalize_memory_type, DerivedObjectType, EnrichmentStatus,
+    GraphRelatedEntry, ObjectSearchFilters, ScopeType, SearchFilters, SourceType,
 };
 
 use super::super::parse::parse_optional_enum;
@@ -129,18 +130,7 @@ pub(in crate::mcp::tools) fn handle_get_entity_context(
                     truncate_body_excerpt(body, MAX_RELATED_BODY_EXCERPT_CHARS)
                 }
             }
-            if let Some(body) = response
-                .living_dossier
-                .as_mut()
-                .and_then(|dossier| dossier.body_text.as_mut())
-            {
-                truncate_body_excerpt(body, MAX_RELATED_BODY_EXCERPT_CHARS);
-            }
-            let heading = response.living_dossier.as_ref().map(|dossier| {
-                let title = dossier.title.as_deref().unwrap_or("Current summary");
-                let body = dossier.body_text.as_deref().unwrap_or_default();
-                format!("Living dossier — {title}\n{body}")
-            });
+            let heading = response.living_dossier.as_mut().map(render_living_dossier);
             let mut result =
                 tool_success(serde_json::to_value(response).expect("entity context serializable"));
             if let (Some(heading), Some(text)) = (heading, result["content"][0]["text"].as_str()) {
@@ -183,7 +173,6 @@ pub(in crate::mcp::tools) fn handle_get_topic_context(
                 .entities
                 .iter_mut()
                 .chain(&mut response.memories)
-                .chain(&mut response.summaries)
                 .filter_map(|object| object.body_text.as_mut())
                 .chain(
                     response
@@ -194,7 +183,29 @@ pub(in crate::mcp::tools) fn handle_get_topic_context(
             {
                 truncate_body_excerpt(body, MAX_RELATED_BODY_EXCERPT_CHARS);
             }
-            tool_success(serde_json::to_value(response).expect("topic context serializable"))
+            for summary in &mut response.summaries {
+                if let Some(body) = &mut summary.body_text {
+                    let max_chars = match summary.scope_type {
+                        ScopeType::Global => MAX_LIVING_DOSSIER_CHARS,
+                        _ => MAX_RELATED_BODY_EXCERPT_CHARS,
+                    };
+                    truncate_body_excerpt(body, max_chars);
+                }
+            }
+            let dossiers = response
+                .living_dossiers
+                .iter_mut()
+                .map(render_living_dossier)
+                .collect::<Vec<_>>();
+            let mut result =
+                tool_success(serde_json::to_value(response).expect("topic context serializable"));
+            if !dossiers.is_empty() {
+                if let Some(text) = result["content"][0]["text"].as_str() {
+                    result["content"][0]["text"] =
+                        format!("Living dossiers\n\n{}\n\n{text}", dossiers.join("\n\n")).into();
+                }
+            }
+            result
         }
         Err(e) => tool_error("internal_error", &e.to_string()),
     }
@@ -311,18 +322,58 @@ pub(in crate::mcp::tools) fn handle_search_objects(
     app: &ArchiveApplication,
     arguments: &Value,
 ) -> Value {
-    let service = match app.require_object_search() {
-        Ok(s) => s,
-        Err(err) => return tool_storage_error(&err),
-    };
     let query = arguments
         .get("query")
         .and_then(Value::as_str)
         .map(|s| s.to_string());
+    for field in ["object_type", "scope_type", "memory_type", "entity_type"] {
+        if arguments.get(field).is_some_and(|value| !value.is_string()) {
+            return tool_error("invalid_params", &format!("{field} must be a string"));
+        }
+    }
     let object_type = match parse_optional_enum(arguments, "object_type", DerivedObjectType::parse)
     {
         Ok(v) => v,
         Err(e) => return e,
+    };
+    let scope_type = match parse_optional_enum(arguments, "scope_type", ScopeType::parse) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    let memory_type = match parse_optional_enum(arguments, "memory_type", normalize_memory_type) {
+        Ok(value) => value.map(str::to_owned),
+        Err(error) => return error,
+    };
+    let entity_type = match parse_optional_enum(arguments, "entity_type", normalize_entity_type) {
+        Ok(value) => value.map(str::to_owned),
+        Err(error) => return error,
+    };
+    let subtype_object_type = match (&memory_type, &entity_type) {
+        (Some(_), Some(_)) => {
+            return tool_error(
+                "invalid_params",
+                "memory_type and entity_type are mutually exclusive",
+            );
+        }
+        (Some(_), None) => Some(DerivedObjectType::Memory),
+        (None, Some(_)) => Some(DerivedObjectType::Entity),
+        (None, None) => None,
+    };
+    if let (Some(explicit), Some(required)) = (object_type, subtype_object_type) {
+        if explicit != required {
+            return tool_error(
+                "invalid_params",
+                &format!(
+                    "{}_type requires object_type to be {}",
+                    required.as_str(),
+                    required.as_str()
+                ),
+            );
+        }
+    }
+    let service = match app.require_object_search() {
+        Ok(s) => s,
+        Err(err) => return tool_storage_error(&err),
     };
     let candidate_key = arguments
         .get("candidate_key")
@@ -340,16 +391,19 @@ pub(in crate::mcp::tools) fn handle_search_objects(
         .clamp(1, SEARCH_LIMIT_CAP);
     let filters = ObjectSearchFilters {
         query,
-        object_type,
+        object_type: object_type.or(subtype_object_type),
         candidate_key,
         artifact_id,
+        scope_type,
+        memory_type,
+        entity_type,
     };
     match service.search(filters, limit) {
         Ok(results) => {
             let results_json: Vec<Value> = results
                 .into_iter()
                 .map(|r| {
-                    json!({
+                    let mut result = json!({
                         "derived_object_id": r.derived_object_id,
                         "artifact_id": r.artifact_id,
                         "derived_object_type": r.derived_object_type.as_str(),
@@ -363,10 +417,14 @@ pub(in crate::mcp::tools) fn handle_search_objects(
                         "valid_from": r.valid_from,
                         "valid_to": r.valid_to,
                         "source_timestamp": r.source_timestamp,
-                    "support_count": r.support_count,
+                        "support_count": r.support_count,
                         "score": r.score,
                         "similarity_score": r.similarity_score,
-                    })
+                    });
+                    if let Some(subtype) = r.object_subtype {
+                        result["object_subtype"] = subtype.into();
+                    }
+                    result
                 })
                 .collect();
             tool_success(json!({ "results": results_json }))
@@ -484,6 +542,16 @@ pub(in crate::mcp::tools) fn handle_get_related(
 /// neighbour. Long enough to be useful as a snippet, short enough that 50
 /// neighbours stay well under the inline-payload cap in `tool_success`.
 const MAX_RELATED_BODY_EXCERPT_CHARS: usize = 512;
+const MAX_LIVING_DOSSIER_CHARS: usize = 4096;
+
+fn render_living_dossier(dossier: &mut GraphRelatedEntry) -> String {
+    if let Some(body) = &mut dossier.body_text {
+        truncate_body_excerpt(body, MAX_LIVING_DOSSIER_CHARS);
+    }
+    let title = dossier.title.as_deref().unwrap_or("Current summary");
+    let body = dossier.body_text.as_deref().unwrap_or_default();
+    format!("Living dossier — {title}\n{body}")
+}
 
 fn truncate_body_excerpt(body: &mut String, max_chars: usize) {
     // Operate on character boundaries to stay UTF-8-safe.
