@@ -174,11 +174,21 @@ impl Drop for FetchSlot {
 
 impl CimdFetcher for BlockingCimdFetcher {
     fn fetch(&self, url: &Url) -> Option<Vec<u8>> {
-        ACTIVE_FETCHES
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                (active < 4).then_some(active + 1)
-            })
-            .ok()?;
+        let mut active = ACTIVE_FETCHES.load(Ordering::Relaxed);
+        loop {
+            if active >= 4 {
+                return None;
+            }
+            match ACTIVE_FETCHES.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => active = observed,
+            }
+        }
         let slot = FetchSlot;
         let url = url.clone();
         let deadline = Instant::now() + FETCH_TIMEOUT;
