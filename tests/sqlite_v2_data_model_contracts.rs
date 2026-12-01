@@ -2430,6 +2430,7 @@ fn consolidate_dry_run_preserves_sqlite_journal_mode() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_open_archive"))
         .current_dir(db.path.parent().unwrap())
         .args(["consolidate", "--dry-run", "--min-memories", "1"])
+        .env("HOME", db.path.parent().unwrap())
         .env("OA_RELATIONAL_STORE", "sqlite")
         .env("OA_SQLITE_PATH", &db.path)
         .output()

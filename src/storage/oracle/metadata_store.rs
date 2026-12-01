@@ -464,7 +464,7 @@ impl ConsolidationQueries for OracleConsolidationQueries<'_> {
         let statement = super::read_statement(self.0, &sql)
             .map_err(|source| storage_error("prepare consolidation query", source))?;
         let rows = statement
-            .query(&[&value])
+            .query_named(&[("id", &value)])
             .map_err(|source| storage_error("query material", source))?;
         rows.map(|row| {
             let row = row.map_err(|source| storage_error("read query row", source))?;
