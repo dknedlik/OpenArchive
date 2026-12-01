@@ -1,0 +1,143 @@
+name: Build & Deploy OpenArchive to OCI (ARM64)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-oci-main
+  cancel-in-progress: false
+
+jobs:
+  build-arm64:
+    name: Build Oracle Linux 9 ARM64 Release Binary
+    runs-on: ubuntu-24.04-arm
+    # Build inside oraclelinux:9 so glibc (2.34) matches the OCI Oracle Linux 9 ARM VM exactly.
+    container:
+      image: oraclelinux:9
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf install -y gcc gcc-c++ make cmake pkgconfig openssl-devel git curl tar gzip ca-certificates
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ol9-arm64-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ol9-arm64-cargo-
+
+      - name: Build release open_archive binary
+        run: |
+          cargo build --release --bin open_archive
+          ls -lh target/release/open_archive
+          ldd target/release/open_archive
+
+      - name: Package release tarball (binary + Oracle migrations + deploy scripts)
+        run: |
+          mkdir -p dist/sql/oracle/migrations dist/deploy
+          cp target/release/open_archive dist/open_archive
+          cp sql/oracle/migrations/*.sql dist/sql/oracle/migrations/
+          cp -r deploy/* dist/deploy/
+          tar -czf open-archive-ol9-arm64.tar.gz -C dist .
+          ls -lh open-archive-ol9-arm64.tar.gz
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-archive-ol9-arm64
+          path: open-archive-ol9-arm64.tar.gz
+          retention-days: 14
+
+  deploy-oci:
+    name: Deploy to OCI ARM VM
+    needs: build-arm64
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Check deploy credentials
+        id: check
+        env:
+          SSH_KEY: ${{ secrets.OCI_DEPLOY_SSH_KEY }}
+          HOST: ${{ secrets.OCI_DEPLOY_HOST }}
+        run: |
+          if [[ -n "${SSH_KEY}" && -n "${HOST}" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping deploy: set OCI_DEPLOY_SSH_KEY and OCI_DEPLOY_HOST repository secrets to enable automated SSH deploy."
+          fi
+
+      - name: Download release artifact
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: open-archive-ol9-arm64
+
+      - name: Deploy binary and restart open-archive service
+        if: steps.check.outputs.ready == 'true'
+        env:
+          OCI_DEPLOY_SSH_KEY: ${{ secrets.OCI_DEPLOY_SSH_KEY }}
+          OCI_DEPLOY_HOST: ${{ secrets.OCI_DEPLOY_HOST }}
+          OCI_DEPLOY_USER: ${{ secrets.OCI_DEPLOY_USER || 'opc' }}
+        run: |
+          set -euo pipefail
+          install -m 0700 -d ~/.ssh
+          printf '%s\n' "${OCI_DEPLOY_SSH_KEY}" > ~/.ssh/deploy_key
+          chmod 0600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${OCI_DEPLOY_HOST}" >> ~/.ssh/known_hosts
+
+          scp -i ~/.ssh/deploy_key open-archive-ol9-arm64.tar.gz "${OCI_DEPLOY_USER}@${OCI_DEPLOY_HOST}:/tmp/open-archive-ol9-arm64.tar.gz"
+
+          ssh -i ~/.ssh/deploy_key "${OCI_DEPLOY_USER}@${OCI_DEPLOY_HOST}" '
+            set -euo pipefail
+            TMP_DIR="$(mktemp -d /tmp/oa-deploy.XXXXXX)"
+            trap "rm -rf \"${TMP_DIR}\" /tmp/open-archive-ol9-arm64.tar.gz" EXIT
+            tar -xzf /tmp/open-archive-ol9-arm64.tar.gz -C "${TMP_DIR}"
+
+            # Keep start wrapper & systemd unit synced on every deploy
+            sudo install -m 0755 -o root -g root "${TMP_DIR}/deploy/scripts/open-archive-start.sh" /usr/local/bin/open-archive-start.sh
+            sudo install -m 0644 -o root -g root "${TMP_DIR}/deploy/systemd/open-archive.service" /etc/systemd/system/open-archive.service
+
+            sudo systemctl stop open-archive || true
+            if [[ -f /opt/open-archive/open_archive ]]; then
+              TS="$(date +%s)"
+              sudo cp -f /opt/open-archive/open_archive "/opt/open-archive/open_archive.bak.${TS}"
+              ls -dt /opt/open-archive/open_archive.bak.* 2>/dev/null | tail -n +4 | xargs -r sudo rm -f || true
+            fi
+
+            sudo install -m 0755 -o openarchive -g openarchive "${TMP_DIR}/open_archive" /opt/open-archive/open_archive
+            sudo mkdir -p /opt/open-archive/sql/oracle/migrations
+            sudo cp -f "${TMP_DIR}"/sql/oracle/migrations/*.sql /opt/open-archive/sql/oracle/migrations/
+            sudo chown -R openarchive:openarchive /opt/open-archive/sql
+
+            sudo systemctl daemon-reload
+            sudo systemctl restart open-archive
+
+            echo "Waiting for OpenArchive health check..."
+            for i in $(seq 1 15); do
+              if curl -fsS http://127.0.0.1:3000/.well-known/oauth-protected-resource >/dev/null; then
+                echo "Health check passed!"
+                exit 0
+              fi
+              sleep 2
+            done
+
+            echo "ERROR: open-archive did not become healthy" >&2
+            sudo systemctl status open-archive --no-pager || true
+            sudo tail -n 100 /var/log/open-archive/error.log || true
+            exit 1
+          '

@@ -1,0 +1,76 @@
+[Unit]
+Description=OpenArchive Remote MCP Server (Oracle ADB 23ai + OAuth 2.1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openarchive
+Group=openarchive
+WorkingDirectory=/opt/open-archive
+
+# Non-secret OCI identifiers (actual secret payloads are fetched at runtime via Instance Principal)
+Environment="OCI_REGION=us-phoenix-1"
+Environment="OA_DATABASE_OCID=ocid1.autonomousdatabase.oc1.phx.anyhqljsrtc2braaczsfultrgcapjbcyiz7veibeoivdxg2qobica7bosxeq"
+Environment="OA_DB_PASSWORD_SECRET_ID=ocid1.vaultsecret.oc1.phx.amaaaaaartc2braap7rkxxksweqf6o4jwuta2swlib6ygxodvvyzeg5mbr6q"
+Environment="OA_GEMINI_API_KEY_SECRET_ID=ocid1.vaultsecret.oc1.phx.amaaaaaartc2braayy2oe3rxksdcu4fdij2l27xs6ziblikhvhfgk5ak445a"
+Environment="OA_REMOTE_MCP_PASSPHRASE_SECRET_ID=ocid1.vaultsecret.oc1.phx.amaaaaaartc2braah7kshizbbeulu2f4lvy2p5umbe2xd7bia44fmdbxkf5a"
+Environment="OA_REMOTE_MCP_SIGNING_KEY_SECRET_ID=ocid1.vaultsecret.oc1.phx.amaaaaaartc2braazormcephy6vkl5gxa3dsoqprnnmtxfjxmy3tfnmb3dlq"
+Environment="OA_WALLET_PASSWORD_SECRET_ID=ocid1.vaultsecret.oc1.phx.amaaaaaartc2braauqjydbopmowm6bcqyyp2o4ewo7l7qjfwml3vb7nmbhra"
+
+# Runtime configuration
+Environment="RUST_LOG=info"
+Environment="OA_HTTP_BIND=127.0.0.1:3000"
+Environment="OA_HTTP_REQUEST_WORKERS=2"
+Environment="OA_ENRICHMENT_WORKERS=1"
+Environment="OA_ENRICHMENT_POLL_INTERVAL_MS=2000"
+
+# Storage (Oracle ADB 23ai for relational + native FLOAT32 vectors)
+Environment="OA_RELATIONAL_STORE=oracle"
+Environment="OA_VECTOR_STORE=oracle"
+Environment="OA_OBJECT_STORE=local_fs"
+Environment="OA_OBJECT_STORE_ROOT=/opt/open-archive/objects"
+Environment="OA_ORACLE_CONNECT_STRING=cleanengine_tp"
+Environment="OA_ORACLE_USERNAME=OPEN_ARCHIVE"
+Environment="OA_ORACLE_WALLET_LOCATION=/opt/open-archive/wallet"
+Environment="OA_ORACLE_CALL_TIMEOUT_MS=30000"
+Environment="OA_DB_POOL_MIN=1"
+Environment="OA_DB_POOL_MAX=4"
+Environment="OA_DB_POOL_INCREMENT=1"
+Environment="OA_DB_POOL_GET_TIMEOUT_MS=30000"
+
+# Inference & embeddings (used for live MCP writeback reconciliation + query embeddings + Living Dossiers)
+Environment="OA_MODEL_PROVIDER=gemini"
+Environment="OA_INFERENCE_MODE=direct"
+Environment="OA_HEAVY_MODEL=gemini-4-hydrogen"
+Environment="OA_FAST_MODEL=gemini-4-hydrogen"
+Environment="OA_GEMINI_THINKING_BUDGET=512"
+Environment="OA_EXTRACT_CHUNK_SEGMENTS=200"
+Environment="OA_EXTRACT_CHUNK_MAX_CHARS=200000"
+Environment="OA_EMBEDDING_PROVIDER=gemini"
+Environment="OA_EMBEDDING_MODEL=gemini-embedding-2"
+Environment="OA_EMBEDDING_DIMENSIONS=3072"
+Environment="OA_DIRECT_EXTRACT_WORKERS=1"
+Environment="OA_DIRECT_RECONCILE_WORKERS=1"
+Environment="OA_DIRECT_EMBEDDING_WORKERS=1"
+
+# Remote Streamable HTTP MCP + OAuth 2.1
+Environment="OA_REMOTE_MCP_ENABLED=true"
+Environment="OA_REMOTE_MCP_PUBLIC_BASE_URL=https://archive.slightlyperplexed.com"
+Environment="OA_REMOTE_MCP_STATE_PATH=/var/lib/caddy/open-archive/remote_mcp_state.json"
+Environment="OA_REMOTE_MCP_ALLOWED_ORIGINS=https://claude.ai,https://gemini.google.com,https://chatgpt.com,https://grok.com"
+Environment="OA_REMOTE_MCP_ALLOW_CIMD=true"
+Environment="OA_REMOTE_MCP_ALLOW_DCR=true"
+
+ExecStart=/usr/local/bin/open-archive-start.sh
+ExecStop=/bin/kill -SIGTERM $MAINPID
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=append:/var/log/open-archive/app.log
+StandardError=append:/var/log/open-archive/error.log
+SyslogIdentifier=open_archive
+
+[Install]
+WantedBy=multi-user.target

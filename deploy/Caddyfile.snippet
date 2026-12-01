@@ -1,0 +1,18 @@
+# OpenArchive Remote MCP + OAuth 2.1 reverse proxy block for Caddy.
+# Exposes ONLY the OAuth 2.1 discovery/auth endpoints and Streamable HTTP /mcp.
+# Local operational endpoints (/imports/*, /artifacts, /review/*) stay localhost-only.
+archive.slightlyperplexed.com {
+	@mcp_public {
+		path /mcp /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/* /.well-known/oauth-authorization-server /.well-known/oauth-authorization-server/* /oauth/register /oauth/authorize /oauth/token /oauth/revoke
+	}
+
+	handle @mcp_public {
+		reverse_proxy 127.0.0.1:3000 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}
