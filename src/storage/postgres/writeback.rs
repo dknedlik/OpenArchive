@@ -486,7 +486,7 @@ pub fn store_agent_memory(
             )?,
         };
 
-        let derivation_run_id = format!("agentrun-{}", &memory.derived_object_id);
+        let derivation_run_id = format!("agentrun-{}", memory.derived_object_id);
         client
             .execute(
                 "INSERT INTO oa_derivation_run \

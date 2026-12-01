@@ -126,20 +126,26 @@ impl RemoteMcpRuntime {
             .iter()
             .filter(|header| header.field.equiv("Origin"));
         let origin = origins.next().map(|header| header.value.as_str());
-        if origins.next().is_some()
-            || origin.is_some_and(|origin| {
-                origin != self.origin
-                    && !self
-                        .config
-                        .allowed_origins
-                        .iter()
-                        .any(|allowed| allowed == origin)
-            })
-        {
+        let multiple_origins = origins.next().is_some();
+        let origin_allowed = origin.is_none_or(|origin| {
+            origin == self.origin
+                || self
+                    .config
+                    .allowed_origins
+                    .iter()
+                    .any(|allowed| allowed == origin)
+        });
+        let top_level_authorize_nav =
+            path == "/oauth/authorize" && request.method() == &Method::Get;
+        if multiple_origins || (!origin_allowed && !top_level_authorize_nav) {
+            log::warn!(
+                "remote MCP rejected forbidden origin={origin:?} multiple={multiple_origins} method={} path={path}",
+                request.method()
+            );
             return Some(text_response(StatusCode(403), "forbidden origin"));
         }
 
-        let origin = origin.map(str::to_owned);
+        let origin = origin.filter(|_| origin_allowed).map(str::to_owned);
         let methods = match path {
             "/oauth/authorize" => "GET, POST, OPTIONS",
             "/resource-metadata" | "/server-metadata" => "GET, OPTIONS",

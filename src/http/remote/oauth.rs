@@ -291,7 +291,10 @@ impl RemoteMcpRuntime {
             "Content-Security-Policy",
             "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         );
-        set_header(&mut response, "Referrer-Policy", "no-referrer");
+        // Use `same-origin` rather than `no-referrer` so browsers send the real same-origin
+        // `Origin` header (not `Origin: null`) when submitting the consent POST form while still
+        // stripping query parameters on cross-origin redirects.
+        set_header(&mut response, "Referrer-Policy", "same-origin");
         let secure = if self.config.public_base_url.starts_with("https:") {
             "; Secure"
         } else {
