@@ -236,9 +236,17 @@ impl RemoteMcpRuntime {
             }
             (&Method::Post, "/oauth/authorize" | "/oauth/token" | "/oauth/revoke") => {
                 if !is_content_type(request, "application/x-www-form-urlencoded") {
+                    log::warn!(
+                        "remote MCP {path} rejected: unexpected Content-Type={:?}",
+                        header(request, "Content-Type")
+                    );
                     return oauth_error(415, "invalid_request");
                 }
                 let Some(form) = parse_form(&body) else {
+                    log::warn!(
+                        "remote MCP {path} rejected: parse_form failed (body_len={})",
+                        body.len()
+                    );
                     return oauth_error(400, "invalid_request");
                 };
                 match path {

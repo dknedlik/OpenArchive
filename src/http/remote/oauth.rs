@@ -309,25 +309,41 @@ impl RemoteMcpRuntime {
     }
 
     pub(super) fn consent_post(&self, request: &dyn Request, form: Form) -> HttpResponse {
-        let Some(cookie) = header(request, "Cookie").and_then(|cookies| {
-            cookies
-                .split(';')
-                .filter_map(|cookie| cookie.trim().split_once('='))
-                .find_map(|(name, value)| (name == COOKIE_NAME).then_some(value))
-        }) else {
-            return oauth_error(403, "invalid_request");
-        };
         let csrf = form_value(&form, "csrf");
-        if csrf.len() != 43 || !crypto::equal(&crypto::digest(cookie), &crypto::digest(csrf)) {
+        let csrf_digest = crypto::digest(csrf);
+        let cookies: Vec<&str> = request
+            .headers()
+            .iter()
+            .filter(|header| header.field.equiv("Cookie"))
+            .flat_map(|header| header.value.as_str().split(';'))
+            .filter_map(|cookie| cookie.trim().split_once('='))
+            .filter_map(|(name, value)| (name == COOKIE_NAME).then_some(value))
+            .collect();
+        if cookies.is_empty() {
+            log::warn!("remote MCP consent_post rejected: missing {COOKIE_NAME} cookie");
+            return oauth_error(403, "invalid_request");
+        }
+        if csrf.len() != 43
+            || !cookies
+                .iter()
+                .any(|cookie| crypto::equal(&crypto::digest(cookie), &csrf_digest))
+        {
+            log::warn!(
+                "remote MCP consent_post rejected: csrf_mismatch csrf_len={} cookie_count={}",
+                csrf.len(),
+                cookies.len()
+            );
             return oauth_error(403, "invalid_request");
         }
         let pending = self.pending.lock().unwrap().remove(csrf);
         let Some(pending) = pending.filter(|entry| entry.expires > now()) else {
+            log::warn!("remote MCP consent_post rejected: pending_missing_or_expired");
             return oauth_error(403, "invalid_request");
         };
         let authorization = pending.value;
         let decision = form_value(&form, "decision");
         if !matches!(decision, "approve" | "deny") {
+            log::warn!("remote MCP consent_post rejected: invalid_decision={decision:?}");
             return oauth_error(400, "invalid_request");
         }
         if !crypto::equal(
@@ -393,9 +409,20 @@ impl RemoteMcpRuntime {
 
     pub(super) fn token(&self, request: &dyn Request, form: Form) -> HttpResponse {
         let Some(id) = self.authenticate(request, &form) else {
+            log::warn!(
+                "remote MCP token rejected: invalid_client grant_type={:?} has_auth_header={} has_client_secret={}",
+                form.get("grant_type"),
+                header(request, "Authorization").is_some(),
+                form.contains_key("client_secret")
+            );
             return invalid_client();
         };
         if !self.resource_matches(&form) {
+            log::warn!(
+                "remote MCP token rejected: resource mismatch got={:?} expected={:?}",
+                form.get("resource"),
+                self.resource
+            );
             let error = if form_value(&form, "grant_type") == "refresh_token" {
                 "invalid_grant"
             } else {
