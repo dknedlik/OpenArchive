@@ -258,6 +258,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 enqueue_embed: embedding_provider.is_some() && embedding_store.is_some(),
                 enqueue_reconcile: true,
             };
+            let metadata_store = Arc::new(PostgresDerivedMetadataStore::new(pg_config.clone()));
             let app = Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
                 operator_store: Some(Arc::clone(&operator_store)),
                 import_store: Arc::clone(&import_store),
@@ -272,8 +273,8 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 object_store: Arc::clone(&object_store),
                 writeback_store: Some(writeback_store.clone()),
                 writeback_options,
+                consolidation_store: Some(metadata_store.clone()),
             }));
-            let metadata_store = Arc::new(PostgresDerivedMetadataStore::new(pg_config.clone()));
             Ok(ServiceBundle {
                 app,
                 read_store,
@@ -360,6 +361,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 enqueue_reconcile: true,
             };
 
+            let metadata_store = Arc::new(SqliteDerivedMetadataStore::new(sqlite_config.clone()));
             let app = Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
                 operator_store: Some(Arc::clone(&operator_store)),
                 import_store: Arc::clone(&import_store),
@@ -374,9 +376,8 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 object_store: Arc::clone(&object_store),
                 writeback_store: Some(writeback_store.clone()),
                 writeback_options,
+                consolidation_store: Some(metadata_store.clone()),
             }));
-
-            let metadata_store = Arc::new(SqliteDerivedMetadataStore::new(sqlite_config.clone()));
             Ok(ServiceBundle {
                 app,
                 read_store,
@@ -456,6 +457,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 object_store,
                 writeback_store: Some(writeback_store.clone()),
                 writeback_options,
+                consolidation_store: Some(metadata_store.clone()),
             }));
             Ok(ServiceBundle {
                 app,

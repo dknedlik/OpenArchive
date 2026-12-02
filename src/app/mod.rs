@@ -10,12 +10,13 @@ pub mod writeback;
 
 use std::sync::Arc;
 
+use crate::config::ConsolidationConfig;
 use crate::embedding::EmbeddingProvider;
 use crate::object_store::ObjectStore;
 use crate::storage::{
     ArchiveRetrievalStore, ArchiveSearchReadStore, ArtifactDetailReadStore, ArtifactReadStore,
-    CrossArtifactReadStore, DerivedObjectSearchStore, ImportWriteStore, OperatorStore, ReviewStore,
-    WritebackOptions, WritebackStore,
+    ConsolidationStore, CrossArtifactReadStore, DerivedObjectSearchStore, ImportWriteStore,
+    OperatorStore, ReviewStore, WritebackOptions, WritebackStore,
 };
 
 pub struct ArchiveApplication {
@@ -46,6 +47,7 @@ pub struct ArchiveApplicationDeps {
     pub object_store: Arc<dyn ObjectStore + Send + Sync>,
     pub writeback_store: Option<Arc<dyn WritebackStore + Send + Sync>>,
     pub writeback_options: WritebackOptions,
+    pub consolidation_store: Option<Arc<dyn ConsolidationStore>>,
 }
 
 impl ArchiveApplication {
@@ -138,6 +140,7 @@ impl ArchiveApplication {
             object_store,
             writeback_store,
             writeback_options,
+            consolidation_store,
         } = deps;
         let context_pack = match (artifact_detail_store.clone(), cross_artifact_store) {
             (Some(cp), Some(ca)) => Some(
@@ -171,8 +174,15 @@ impl ArchiveApplication {
                 )
             }),
             review: review_store.map(review::ReviewService::new),
-            writeback: writeback_store
-                .map(|store| writeback::WritebackService::with_options(store, writeback_options)),
+            writeback: writeback_store.map(|store| {
+                let config = ConsolidationConfig::from_env().unwrap_or_default();
+                writeback::WritebackService::with_consolidation(
+                    store,
+                    writeback_options,
+                    consolidation_store,
+                    config,
+                )
+            }),
         }
     }
 }

@@ -813,6 +813,7 @@ mod tests {
             object_store,
             writeback_store: None,
             writeback_options: open_archive::storage::WritebackOptions::default(),
+            consolidation_store: None,
         }))
     }
 }

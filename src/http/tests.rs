@@ -477,6 +477,7 @@ fn test_app(store: MockStore) -> Arc<ArchiveApplication> {
         object_store,
         writeback_store: None,
         writeback_options: crate::storage::WritebackOptions::default(),
+        consolidation_store: None,
     }))
 }
 
