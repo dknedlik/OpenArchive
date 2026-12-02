@@ -52,6 +52,7 @@ fn render_tool_result_text(value: &Value, summary: &str) -> String {
 
 fn should_include_payload_text(value: &Value) -> bool {
     [
+        "sources",
         "items",
         "hits",
         "results",
@@ -87,6 +88,14 @@ pub(in crate::mcp::tools) fn tool_app_error(err: &crate::error::OpenArchiveError
 }
 
 fn summarize_tool_result(value: &Value) -> String {
+    if let Some(artifact_count) = value.get("artifact_count").and_then(Value::as_u64) {
+        let sources = value
+            .get("sources")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        return format!("Archive status: {artifact_count} artifacts across {sources} sources; per-source coverage and capture watermarks below.");
+    }
+
     if let Some(items) = value.get("items").and_then(Value::as_array) {
         return format!("{} review items", items.len());
     }

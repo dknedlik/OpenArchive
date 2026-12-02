@@ -37,6 +37,7 @@ fn test_app_with_object_search(
     )));
     let review = Some(ReviewService::new(Arc::new(MockReviewStore)));
     ArchiveApplication {
+        operator_store: None,
         artifacts: crate::app::artifacts::ArtifactQueryService::new(Arc::new(
             MockArtifactReadStore,
         )),
@@ -1413,4 +1414,204 @@ fn initialize_advertises_retrieval_and_writeback_guidance_on_supported_versions(
             assert!(instructions.contains(term), "missing {term} for {version}");
         }
     }
+}
+
+#[test]
+fn archive_status_exposes_sqlite_source_coverage_and_read_scope() {
+    use crate::storage::{OperatorStore, SqliteOperatorStore};
+    let path = std::env::temp_dir().join(format!(
+        "oa-watermarks-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let config = crate::config::SqliteConfig {
+        path: path.clone(),
+        busy_timeout: std::time::Duration::from_secs(5),
+    };
+    crate::migrations::sqlite::migrate(&config).unwrap();
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let captured = "2026-12-01T12:00:00Z";
+    for (id, source, start, end, created, capture) in [
+        (
+            "chat-old",
+            "chatgpt_export",
+            Some("2026-11-01T10:00:00Z"),
+            Some("2026-11-02T10:00:00Z"),
+            Some("2026-10-01T10:00:00Z"),
+            captured,
+        ),
+        (
+            "chat-new",
+            "chatgpt_export",
+            Some("2026-11-23T10:00:00Z"),
+            Some("2026-11-24T10:00:00Z"),
+            None,
+            "2026-11-30T12:00:00Z",
+        ),
+        ("live", "mcp_live", None, None, None, captured),
+        (
+            "created",
+            "text_file",
+            None,
+            None,
+            Some("2026-10-02T10:00:00Z"),
+            captured,
+        ),
+        (
+            "end-only",
+            "claude_export",
+            None,
+            Some("2026-10-03T10:00:00Z"),
+            None,
+            captured,
+        ),
+        (
+            "start-only",
+            "gemini_takeout",
+            Some("2026-10-04T10:00:00Z"),
+            None,
+            None,
+            captured,
+        ),
+    ] {
+        connection.execute(
+            "INSERT INTO oa_artifact (artifact_id, artifact_class, source_type, artifact_status,
+             enrichment_status, source_conversation_hash, content_hash_version, content_facets_json,
+             normalization_version, started_at, ended_at, created_at_source, captured_at)
+             VALUES (?1, 'conversation', ?2, 'captured', 'pending', ?1, 'v1', '{}', 'v1', ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, source, start, end, created, capture],
+        ).unwrap();
+    }
+    let store = Arc::new(SqliteOperatorStore::new(config));
+    let snapshot = store.load_archive_status().unwrap();
+    assert_eq!(snapshot.artifact_count, 6);
+    let expected = [
+        (
+            "chatgpt_export",
+            2,
+            "2026-11-01T10:00:00Z",
+            "2026-11-24T10:00:00Z",
+        ),
+        (
+            "claude_export",
+            1,
+            "2026-10-03T10:00:00Z",
+            "2026-10-03T10:00:00Z",
+        ),
+        (
+            "gemini_takeout",
+            1,
+            "2026-10-04T10:00:00Z",
+            "2026-10-04T10:00:00Z",
+        ),
+        ("mcp_live", 1, captured, captured),
+        (
+            "text_file",
+            1,
+            "2026-10-02T10:00:00Z",
+            "2026-10-02T10:00:00Z",
+        ),
+    ];
+    for (source, count, earliest, latest) in expected {
+        let row = snapshot
+            .artifacts_by_source
+            .iter()
+            .find(|row| row.source_type.as_str() == source)
+            .unwrap();
+        assert_eq!(row.count, count);
+        assert_eq!(row.earliest_at.as_deref(), Some(earliest));
+        assert_eq!(row.latest_at.as_deref(), Some(latest));
+        assert_eq!(row.latest_captured_at.as_deref(), Some(captured));
+    }
+    let mut app = test_app();
+    app.operator_store = Some(store);
+    let listed = super::server::dispatch(&app, json!(1), "tools/list", None, "2025-11-25");
+    let definition = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "get_archive_status")
+        .unwrap();
+    assert_eq!(
+        definition["inputSchema"],
+        json!({"type":"object","properties":{},"additionalProperties":false})
+    );
+    assert_eq!(super::server::tool_scope(Some(definition)), "mcp:read");
+    let response = super::server::dispatch(
+        &app,
+        json!(2),
+        "tools/call",
+        Some(json!({"name":"get_archive_status","arguments":{}})),
+        "2025-11-25",
+    );
+    assert_eq!(response["result"]["isError"], false);
+    let payload = &response["result"]["structuredContent"];
+    assert!(response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("2026-11-24T10:00:00Z"));
+    assert_eq!(payload["artifact_count"], 6);
+    for (source, count, earliest, latest) in expected {
+        let row = payload["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["source_type"] == source)
+            .unwrap();
+        assert_eq!(
+            row,
+            &json!({"source_type":source,"count":count,"earliest_at":earliest,"latest_at":latest,"latest_captured_at":captured})
+        );
+    }
+    assert_eq!(
+        payload["artifacts_by_enrichment_status"],
+        json!([{"enrichment_status":"pending","count":6}])
+    );
+    assert_eq!(payload["jobs_by_status"], json!([]));
+    drop(connection);
+    drop(app);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn archive_status_reports_unavailable_operator_store() {
+    let result = call_tool(
+        &test_app(),
+        json!({"name":"get_archive_status","arguments":{}}),
+    );
+    assert_eq!(result["isError"], true);
+}
+
+#[test]
+fn archive_status_serializes_optional_watermarks_and_job_status() {
+    use crate::storage::{
+        ArchiveStatusSnapshot, ArtifactSourceCount, EnrichmentJobCount, JobStatus, SourceType,
+    };
+    let snapshot = ArchiveStatusSnapshot {
+        artifact_count: 1,
+        artifacts_by_source: vec![ArtifactSourceCount {
+            source_type: SourceType::ChatGptExport,
+            count: 1,
+            earliest_at: None,
+            latest_at: None,
+            latest_captured_at: None,
+        }],
+        artifacts_by_enrichment_status: vec![],
+        jobs_by_status: vec![EnrichmentJobCount {
+            job_status: JobStatus::Retryable,
+            count: 3,
+        }],
+    };
+    let value = serde_json::to_value(snapshot).unwrap();
+    assert_eq!(
+        value["artifacts_by_source"],
+        json!([{"source_type":"chatgpt_export","count":1}])
+    );
+    assert_eq!(
+        value["jobs_by_status"],
+        json!([{"job_status":"retryable","count":3}])
+    );
 }

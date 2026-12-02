@@ -30,7 +30,10 @@ impl OperatorStore for PostgresOperatorStore {
 
             let artifacts_by_source = client
                 .query(
-                    "SELECT source_type, COUNT(*) \
+                    "SELECT source_type, COUNT(*), \
+                     to_char(MIN(COALESCE(started_at, ended_at, created_at_source, captured_at)) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
+                     to_char(MAX(COALESCE(ended_at, started_at, created_at_source, captured_at)) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
+                     to_char(MAX(captured_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
                      FROM oa_artifact \
                      GROUP BY source_type \
                      ORDER BY source_type",
@@ -44,6 +47,9 @@ impl OperatorStore for PostgresOperatorStore {
                     let source_type: String = row.get(0);
                     let count: i64 = row.get(1);
                     Ok(ArtifactSourceCount {
+                        earliest_at: row.get(2),
+                        latest_at: row.get(3),
+                        latest_captured_at: row.get(4),
                         source_type: SourceType::parse(&source_type).ok_or_else(|| {
                             StorageError::InvalidStatusRead {
                                 detail: format!(

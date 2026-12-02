@@ -800,6 +800,7 @@ mod tests {
         let retrieval_store: Arc<dyn ArchiveRetrievalStore + Send + Sync> = store.clone();
         let object_store: Arc<dyn ObjectStore + Send + Sync> = store;
         Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
+            operator_store: None,
             import_store,
             read_store,
             retrieval_store,

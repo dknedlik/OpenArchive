@@ -116,7 +116,16 @@ fn format_source_counts(counts: &[open_archive::storage::ArtifactSourceCount]) -
     }
     counts
         .iter()
-        .map(|count| format!("{}={}", count.source_type.as_str(), count.count))
+        .map(|count| {
+            let mut summary = format!("{}={}", count.source_type.as_str(), count.count);
+            if let Some(latest) = &count.latest_at {
+                summary.push_str(&format!(" latest_at={latest}"));
+            }
+            if let Some(captured) = &count.latest_captured_at {
+                summary.push_str(&format!(" latest_captured_at={captured}"));
+            }
+            summary
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -141,4 +150,29 @@ fn format_job_counts(counts: &[open_archive::storage::EnrichmentJobCount]) -> St
         .map(|count| format!("{}={}", count.job_status.as_str(), count.count))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_source_counts;
+    use open_archive::storage::{ArtifactSourceCount, SourceType};
+
+    #[test]
+    fn source_counts_show_available_watermarks() {
+        assert_eq!(format_source_counts(&[]), "none");
+        let mut source = ArtifactSourceCount {
+            source_type: SourceType::ChatGptExport,
+            count: 2,
+            earliest_at: None,
+            latest_at: None,
+            latest_captured_at: None,
+        };
+        assert_eq!(format_source_counts(&[source.clone()]), "chatgpt_export=2");
+        source.latest_at = Some("2026-11-24T10:00:00Z".to_string());
+        source.latest_captured_at = Some("2026-12-01T12:00:00Z".to_string());
+        assert_eq!(
+            format_source_counts(&[source]),
+            "chatgpt_export=2 latest_at=2026-11-24T10:00:00Z latest_captured_at=2026-12-01T12:00:00Z"
+        );
+    }
 }

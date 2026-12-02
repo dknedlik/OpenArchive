@@ -28,7 +28,10 @@ impl OperatorStore for OracleOperatorStore {
 
         let source_rows = super::read_statement(
             &conn,
-            "SELECT source_type, COUNT(*) \
+            "SELECT source_type, COUNT(*), \
+             TO_CHAR(SYS_EXTRACT_UTC(MIN(COALESCE(started_at, ended_at, created_at_source, captured_at))), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9\"Z\"'), \
+             TO_CHAR(SYS_EXTRACT_UTC(MAX(COALESCE(ended_at, started_at, created_at_source, captured_at))), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9\"Z\"'), \
+             TO_CHAR(SYS_EXTRACT_UTC(MAX(captured_at)), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9\"Z\"') \
              FROM oa_artifact \
              GROUP BY source_type \
              ORDER BY source_type",
@@ -49,6 +52,15 @@ impl OperatorStore for OracleOperatorStore {
                 source: Box::new(source),
             })?;
             artifacts_by_source.push(ArtifactSourceCount {
+                earliest_at: row.get(2).map_err(|source| StorageError::ListArtifacts {
+                    source: Box::new(source),
+                })?,
+                latest_at: row.get(3).map_err(|source| StorageError::ListArtifacts {
+                    source: Box::new(source),
+                })?,
+                latest_captured_at: row.get(4).map_err(|source| StorageError::ListArtifacts {
+                    source: Box::new(source),
+                })?,
                 source_type: SourceType::parse(&source_type).ok_or_else(|| {
                     StorageError::InvalidStatusRead {
                         detail: format!("invalid source_type in status snapshot: {source_type}"),

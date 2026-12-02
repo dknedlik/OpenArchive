@@ -618,3 +618,19 @@ pub(in crate::mcp::tools) fn handle_get_timeline(
         Err(err) => tool_storage_error(&err),
     }
 }
+
+pub(in crate::mcp::tools) fn handle_get_archive_status(app: &ArchiveApplication) -> Value {
+    let store = match app.require_operator_store() {
+        Ok(store) => store,
+        Err(err) => return tool_storage_error(&err),
+    };
+    match store.load_archive_status() {
+        Ok(snapshot) => tool_success(json!({
+            "artifact_count": snapshot.artifact_count,
+            "sources": snapshot.artifacts_by_source,
+            "artifacts_by_enrichment_status": snapshot.artifacts_by_enrichment_status,
+            "jobs_by_status": snapshot.jobs_by_status,
+        })),
+        Err(err) => tool_storage_error(&err),
+    }
+}

@@ -14,11 +14,12 @@ use crate::embedding::EmbeddingProvider;
 use crate::object_store::ObjectStore;
 use crate::storage::{
     ArchiveRetrievalStore, ArchiveSearchReadStore, ArtifactDetailReadStore, ArtifactReadStore,
-    CrossArtifactReadStore, DerivedObjectSearchStore, ImportWriteStore, ReviewStore,
+    CrossArtifactReadStore, DerivedObjectSearchStore, ImportWriteStore, OperatorStore, ReviewStore,
     WritebackOptions, WritebackStore,
 };
 
 pub struct ArchiveApplication {
+    pub operator_store: Option<Arc<dyn OperatorStore + Send + Sync>>,
     pub artifacts: artifacts::ArtifactQueryService,
     pub imports: imports::ImportApplicationService,
     pub retrieval: Arc<dyn retrieval::ArchiveRetrievalServiceApi>,
@@ -32,6 +33,7 @@ pub struct ArchiveApplication {
 }
 
 pub struct ArchiveApplicationDeps {
+    pub operator_store: Option<Arc<dyn OperatorStore + Send + Sync>>,
     pub import_store: Arc<dyn ImportWriteStore + Send + Sync>,
     pub read_store: Arc<dyn ArtifactReadStore + Send + Sync>,
     pub retrieval_store: Arc<dyn ArchiveRetrievalStore + Send + Sync>,
@@ -47,6 +49,16 @@ pub struct ArchiveApplicationDeps {
 }
 
 impl ArchiveApplication {
+    pub fn require_operator_store(
+        &self,
+    ) -> crate::error::StorageResult<&(dyn OperatorStore + Send + Sync)> {
+        self.operator_store
+            .as_deref()
+            .ok_or(crate::error::StorageError::ServiceUnavailable {
+                service_name: "operator_store",
+            })
+    }
+
     pub fn require_search(&self) -> crate::error::StorageResult<&search::ArchiveSearchService> {
         self.search
             .as_ref()
@@ -113,6 +125,7 @@ impl ArchiveApplication {
 
     pub fn new(deps: ArchiveApplicationDeps) -> Self {
         let ArchiveApplicationDeps {
+            operator_store,
             import_store,
             read_store,
             retrieval_store,
@@ -134,6 +147,7 @@ impl ArchiveApplication {
             _ => None,
         };
         Self {
+            operator_store,
             artifacts: artifacts::ArtifactQueryService::new(read_store),
             imports: imports::ImportApplicationService::new(import_store, object_store),
             retrieval: Arc::new(retrieval::ArchiveRetrievalService::new(retrieval_store)),

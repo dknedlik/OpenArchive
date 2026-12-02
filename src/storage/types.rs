@@ -441,7 +441,8 @@ impl JobType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum JobStatus {
     Pending,
     Running,
@@ -1580,25 +1581,31 @@ pub struct ArtifactListItem {
     pub enrichment_status: EnrichmentStatus,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ArtifactSourceCount {
     pub source_type: SourceType,
     pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earliest_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_captured_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ArtifactEnrichmentCount {
     pub enrichment_status: EnrichmentStatus,
     pub count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct EnrichmentJobCount {
     pub job_status: JobStatus,
     pub count: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ArchiveStatusSnapshot {
     pub artifact_count: usize,
     pub artifacts_by_source: Vec<ArtifactSourceCount>,

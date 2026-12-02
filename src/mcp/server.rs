@@ -104,6 +104,7 @@ pub(crate) fn dispatch(
                     "Start with get_entity_context for named people, places, projects, tools, books, or organizations. Read their Living Dossier (current synthesized state) and linked memories. ",
                     "Use get_topic_context for broad themes or multi-entity questions to find matched entities, Living Dossiers, memories, and links. ",
                     "Use search_objects for structured recall with optional object_type, scope_type (global for Living Dossiers and canonical entities), memory_type, or entity_type filters. ",
+                    "Use get_archive_status to check per-source ingestion watermarks and coverage cutoffs when recent events appear missing. ",
                     "Use search_archive and get_artifact with include_segments set to true for verbatim quotes or raw conversation drill-down. ",
                     "Use store_memory, store_entity, link_objects, and update_object when the user shares durable personal facts, preferences, decisions, or life changes. Pass supersedes_object_id to store_memory when recording an updated fact, or use update_object with replacement_object_id to supersede or reject an existing object."
                 ),
@@ -139,9 +140,9 @@ pub(crate) fn tool_scope(params: Option<&Value>) -> &'static str {
             | "retry_artifact_enrichment",
         ) => "mcp:write",
         Some(
-            "search_archive" | "get_artifact" | "get_context_pack" | "get_note_metadata"
-            | "search_objects" | "get_entity_context" | "get_topic_context" | "list_artifacts"
-            | "get_related" | "get_timeline" | "list_review_items",
+            "get_archive_status" | "search_archive" | "get_artifact" | "get_context_pack"
+            | "get_note_metadata" | "search_objects" | "get_entity_context" | "get_topic_context"
+            | "list_artifacts" | "get_related" | "get_timeline" | "list_review_items",
         ) => "mcp:read",
         _ => "mcp",
     }

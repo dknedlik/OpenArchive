@@ -8,6 +8,11 @@ use super::{REVIEW_LIMIT_CAP, SEARCH_LIMIT_CAP};
 pub(in crate::mcp) fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
+            "name": "get_archive_status",
+            "description": "Return archive inventory counts, enrichment job queue summary, and per-source ingestion watermarks (earliest_at, latest_at, latest_captured_at) so you can tell whether recent events are absent because exports predate them.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
             "name": "search_archive",
             "description": "Search the archive and return up to 50 ranked hits with match kind, snippet, and score.",
             "inputSchema": {

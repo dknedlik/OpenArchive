@@ -184,7 +184,10 @@ impl OperatorStore for SqliteOperatorStore {
             .map_err(|source| db_err(&self.config, source))?;
         let mut artifact_source_stmt = connection
             .prepare(
-                "SELECT source_type, COUNT(*) \
+                "SELECT source_type, COUNT(*), \
+                 MIN(COALESCE(started_at, ended_at, created_at_source, captured_at)), \
+                 MAX(COALESCE(ended_at, started_at, created_at_source, captured_at)), \
+                 MAX(captured_at) \
                  FROM oa_artifact \
                  GROUP BY source_type \
                  ORDER BY source_type",
@@ -194,6 +197,9 @@ impl OperatorStore for SqliteOperatorStore {
             .query_map([], |row| {
                 let count: i64 = row.get(1)?;
                 Ok(ArtifactSourceCountType {
+                    earliest_at: row.get(2)?,
+                    latest_at: row.get(3)?,
+                    latest_captured_at: row.get(4)?,
                     source_type: parse_source_type(row.get(0)?)?,
                     count: sqlite_count(count, 1)?,
                 })

@@ -259,6 +259,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 enqueue_reconcile: true,
             };
             let app = Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
+                operator_store: Some(Arc::clone(&operator_store)),
                 import_store: Arc::clone(&import_store),
                 read_store: Arc::clone(&read_store),
                 retrieval_store,
@@ -360,6 +361,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
             };
 
             let app = Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
+                operator_store: Some(Arc::clone(&operator_store)),
                 import_store: Arc::clone(&import_store),
                 read_store: Arc::clone(&read_store),
                 retrieval_store,
@@ -441,6 +443,7 @@ pub fn build_service_bundle(config: &AppConfig) -> ConfigResult<ServiceBundle> {
                 enqueue_reconcile: true,
             };
             let app = Arc::new(ArchiveApplication::new(ArchiveApplicationDeps {
+                operator_store: Some(Arc::clone(&operator_store)),
                 import_store,
                 read_store: read_store.clone(),
                 retrieval_store: retrieval.clone(),
