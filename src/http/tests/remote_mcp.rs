@@ -378,7 +378,9 @@ fn authorization_pkce_scopes_rotation_reuse_and_restart() {
         "text/html; charset=utf-8"
     );
     assert_eq!(response_header(&page, "X-Frame-Options"), "DENY");
-    assert!(response_header(&page, "Content-Security-Policy").contains("frame-ancestors 'none'"));
+    let csp = response_header(&page, "Content-Security-Policy");
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(!csp.contains("form-action"));
     let set_cookie = response_header(&page, "Set-Cookie");
     assert!(set_cookie.ends_with("; Secure"));
     assert!(set_cookie.contains("HttpOnly; SameSite=Lax"));

@@ -286,10 +286,12 @@ impl RemoteMcpRuntime {
         ));
         set_header(&mut response, "Content-Type", "text/html; charset=utf-8");
         set_header(&mut response, "X-Frame-Options", "DENY");
+        // Omit `form-action` because Chromium enforces it across every hop of the
+        // cross-origin 302 redirect chain back to the OAuth client's `redirect_uri`.
         set_header(
             &mut response,
             "Content-Security-Policy",
-            "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
         );
         // Use `same-origin` rather than `no-referrer` so browsers send the real same-origin
         // `Origin` header (not `Origin: null`) when submitting the consent POST form while still
