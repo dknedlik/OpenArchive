@@ -954,24 +954,25 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
                     d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
                     d.title, d.body_text,
                     al.link_type, al.predicate, al.confidence_score, al.rationale,
-                    al.valid_from, al.valid_to, al.invalidated_at,
+                    strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(al.valid_from, d.valid_from)), strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(al.valid_to, d.valid_to)), al.invalidated_at,
                     CASE WHEN al.target_object_id = ?1 AND al.link_type = 'about'
                         AND al.predicate = 'living_dossier' AND al.invalidated_at IS NULL
                         AND d.object_status = 'active' AND d.derived_object_type = 'summary'
                         AND d.scope_type = 'global' AND d.origin_kind = 'inferred'
                        AND d.artifact_id IS NULL AND d.scope_id = al.target_object_id
                         AND d.candidate_key = 'dossier:' || al.target_object_id
-                       THEN 1 ELSE 0 END AS canonical_living_dossier
+                       THEN 1 ELSE 0 END AS canonical_living_dossier, strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at))
              FROM oa_archive_link al
              JOIN oa_derived_object d
                ON d.derived_object_id = CASE
                     WHEN al.source_object_id = ?1 THEN al.target_object_id
                     ELSE al.source_object_id
                   END
+             LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE (al.source_object_id = ?1 OR al.target_object_id = ?1)
                {active_filter}
              ORDER BY canonical_living_dossier DESC,
-                      al.created_at DESC, al.archive_link_id ASC
+                      COALESCE(d.valid_from, a.ended_at, a.started_at, a.captured_at, al.created_at) DESC, al.archive_link_id ASC
              LIMIT ?2"
         );
         let mut archive_stmt = connection
@@ -1004,6 +1005,7 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
                     valid_from: row.get(12)?,
                     valid_to: row.get(13)?,
                     invalidated_at: row.get(14)?,
+                    source_timestamp: row.get(16)?,
                     canonical_living_dossier: row.get::<_, i32>(15)? == 1,
                 })
             })
@@ -1037,11 +1039,12 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
             sql_params.push(remaining.to_string());
             let sql = format!(
                 "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
-                        d.title, d.body_text
+                        d.title, d.body_text, strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at)), strftime('%Y-%m-%dT%H:%M:%fZ', d.valid_from), strftime('%Y-%m-%dT%H:%M:%fZ', d.valid_to)
                  FROM oa_derived_object source
                  JOIN oa_derived_object d
                    ON d.candidate_key = source.candidate_key
                   AND d.derived_object_id <> source.derived_object_id
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE source.derived_object_id = ?1
                    AND COALESCE(source.candidate_key, '') <> ''
                    AND d.object_status = 'active'
@@ -1068,8 +1071,9 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
                         predicate: None,
                         confidence_score: None,
                         rationale: None,
-                        valid_from: None,
-                        valid_to: None,
+                        source_timestamp: row.get(6)?,
+                        valid_from: row.get(7)?,
+                        valid_to: row.get(8)?,
                         invalidated_at: None,
                         canonical_living_dossier: false,
                     })

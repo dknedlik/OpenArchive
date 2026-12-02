@@ -19,6 +19,7 @@ use crate::object_store::StoredObject;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceType {
+    #[serde(rename = "chatgpt_export")]
     ChatGptExport,
     ClaudeExport,
     GrokExport,
@@ -1837,4 +1838,30 @@ pub struct ReconciliationDecision {
     pub rationale: String,
     pub status: String,
     pub error_message: Option<String>,
+}
+
+#[cfg(test)]
+mod source_type_serde_tests {
+    use super::SourceType;
+    #[test]
+    fn canonical_source_types_round_trip() {
+        use SourceType::*;
+        for variant in [
+            ChatGptExport,
+            ClaudeExport,
+            GrokExport,
+            GeminiTakeout,
+            TextFile,
+            MarkdownFile,
+            ObsidianVault,
+            McpLive,
+        ] {
+            let value = serde_json::to_value(variant).unwrap();
+            assert_eq!(value, serde_json::Value::String(variant.as_str().into()));
+            assert_eq!(
+                serde_json::from_value::<SourceType>(value).unwrap(),
+                variant
+            );
+        }
+    }
 }

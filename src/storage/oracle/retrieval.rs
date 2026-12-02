@@ -573,6 +573,7 @@ fn graph_neighbor(row: &Row) -> StorageResult<GraphRelatedEntry> {
         valid_from: None,
         valid_to: None,
         invalidated_at: None,
+        source_timestamp: None,
         canonical_living_dossier: false,
     })
 }
@@ -813,16 +814,18 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
                         AND d.scope_type = 'global' AND d.origin_kind = 'inferred'
                        AND d.artifact_id IS NULL AND d.scope_id = l.target_object_id
                         AND d.candidate_key = 'dossier:' || l.target_object_id
-                       THEN 1 ELSE 0 END AS canonical_living_dossier
+                       THEN 1 ELSE 0 END AS canonical_living_dossier, {}
              FROM oa_archive_link l
              JOIN oa_derived_object d ON d.derived_object_id = {EDGE_NEIGHBOR}
+             LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
              WHERE {INCIDENT_EDGE} {active_filter}
              ORDER BY canonical_living_dossier DESC,
-                      l.created_at DESC, l.archive_link_id
+                      COALESCE(d.valid_from, a.ended_at, a.started_at, a.captured_at, l.created_at) DESC, l.archive_link_id
              FETCH FIRST :row_limit ROWS ONLY",
-            utc("l.valid_from"),
-            utc("l.valid_to"),
+            utc("COALESCE(l.valid_from, d.valid_from)"),
+            utc("COALESCE(l.valid_to, d.valid_to)"),
             utc("l.invalidated_at"),
+            utc("COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at)"),
         );
         let conn = db::connect(&self.config)?;
         // Each primary-key edge appears once, even when the neighbor has other edges.
@@ -850,6 +853,7 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
                 neighbor.valid_from = get(row, 12)?;
                 neighbor.valid_to = get(row, 13)?;
                 neighbor.invalidated_at = get(row, 14)?;
+                neighbor.source_timestamp = get(row, 16)?;
                 neighbor.canonical_living_dossier = get::<i32>(row, 15)? == 1;
                 Ok(neighbor)
             },
@@ -884,32 +888,46 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
                     format!("AND d.derived_object_id NOT IN ({placeholders})")
                 };
                 let sql = format!(
-                    "SELECT {NEIGHBOR}
+                    "SELECT {NEIGHBOR}, {}, {}, {}
                      FROM oa_derived_object src
                      JOIN oa_derived_object d ON d.candidate_key = src.candidate_key
                          AND d.derived_object_id <> src.derived_object_id
+                     LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                      WHERE src.derived_object_id = :object_id AND {ACTIVE}
                        {exclude_clause}
-                     ORDER BY d.derived_object_id FETCH FIRST :remaining ROWS ONLY"
+                     ORDER BY d.derived_object_id FETCH FIRST :remaining ROWS ONLY",
+                    utc("COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at)"),
+                    utc("d.valid_from"),
+                    utc("d.valid_to")
                 );
                 results.extend(query(
                     &conn,
                     &sql,
                     &binds,
                     "load shared-key graph neighbors",
-                    graph_neighbor,
+                    |row| {
+                        let mut neighbor = graph_neighbor(row)?;
+                        neighbor.source_timestamp = get(row, 6)?;
+                        neighbor.valid_from = get(row, 7)?;
+                        neighbor.valid_to = get(row, 8)?;
+                        Ok(neighbor)
+                    },
                 )?);
             } else {
                 // When explicit neighbors exceed IN_LIST_CHUNK, avoid large SQL IN/JSON binds
                 // by fetching bounded candidates and filtering explicit neighbors in Rust.
                 let fetch_limit = sql_limit(limit)?;
                 let sql = format!(
-                    "SELECT {NEIGHBOR}
+                    "SELECT {NEIGHBOR}, {}, {}, {}
                      FROM oa_derived_object src
                      JOIN oa_derived_object d ON d.candidate_key = src.candidate_key
                          AND d.derived_object_id <> src.derived_object_id
+                     LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                      WHERE src.derived_object_id = :object_id AND {ACTIVE}
-                     ORDER BY d.derived_object_id FETCH FIRST :fetch_limit ROWS ONLY"
+                     ORDER BY d.derived_object_id FETCH FIRST :fetch_limit ROWS ONLY",
+                    utc("COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at)"),
+                    utc("d.valid_from"),
+                    utc("d.valid_to")
                 );
                 let candidates = query(
                     &conn,
@@ -919,7 +937,13 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
                         ("fetch_limit", &fetch_limit),
                     ],
                     "load shared-key graph neighbors",
-                    graph_neighbor,
+                    |row| {
+                        let mut neighbor = graph_neighbor(row)?;
+                        neighbor.source_timestamp = get(row, 6)?;
+                        neighbor.valid_from = get(row, 7)?;
+                        neighbor.valid_to = get(row, 8)?;
+                        Ok(neighbor)
+                    },
                 )?;
                 for candidate in candidates {
                     if explicit_neighbors.contains(&candidate.derived_object_id) {

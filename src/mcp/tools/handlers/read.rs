@@ -186,7 +186,7 @@ pub(in crate::mcp::tools) fn handle_get_topic_context(
             for summary in &mut response.summaries {
                 if let Some(body) = &mut summary.body_text {
                     let max_chars = match summary.scope_type {
-                        ScopeType::Global => MAX_LIVING_DOSSIER_CHARS,
+                        ScopeType::Global => MAX_SECONDARY_LIVING_DOSSIER_CHARS,
                         _ => MAX_RELATED_BODY_EXCERPT_CHARS,
                     };
                     truncate_body_excerpt(body, max_chars);
@@ -195,7 +195,15 @@ pub(in crate::mcp::tools) fn handle_get_topic_context(
             let dossiers = response
                 .living_dossiers
                 .iter_mut()
-                .map(render_living_dossier)
+                .enumerate()
+                .map(|(index, dossier)| {
+                    if index > 0 {
+                        if let Some(body) = &mut dossier.body_text {
+                            truncate_body_excerpt(body, MAX_SECONDARY_LIVING_DOSSIER_CHARS);
+                        }
+                    }
+                    render_living_dossier(dossier)
+                })
                 .collect::<Vec<_>>();
             let mut result =
                 tool_success(serde_json::to_value(response).expect("topic context serializable"));
@@ -543,6 +551,7 @@ pub(in crate::mcp::tools) fn handle_get_related(
 /// neighbours stay well under the inline-payload cap in `tool_success`.
 const MAX_RELATED_BODY_EXCERPT_CHARS: usize = 512;
 const MAX_LIVING_DOSSIER_CHARS: usize = 4096;
+const MAX_SECONDARY_LIVING_DOSSIER_CHARS: usize = 1024;
 
 fn render_living_dossier(dossier: &mut GraphRelatedEntry) -> String {
     if let Some(body) = &mut dossier.body_text {

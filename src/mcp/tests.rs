@@ -907,6 +907,7 @@ impl crate::storage::DerivedObjectSearchStore for FatBodyObjectSearchStore {
         let body = "x".repeat(self.body_chars);
         Ok((0..self.count)
             .map(|i| crate::storage::GraphRelatedEntry {
+                source_timestamp: None,
                 canonical_living_dossier: false,
                 archive_link_id: Some(format!("alink-{i}")),
                 direction: Some(crate::storage::LinkDirection::Outgoing),
@@ -1099,6 +1100,7 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
             _limit: usize,
         ) -> crate::error::StorageResult<Vec<crate::storage::GraphRelatedEntry>> {
             let memory = crate::storage::GraphRelatedEntry {
+                source_timestamp: None,
                 canonical_living_dossier: false,
                 archive_link_id: Some("link-1".to_string()),
                 direction: Some(crate::storage::LinkDirection::Incoming),
@@ -1128,7 +1130,12 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
                 predicate: Some("living_dossier".into()),
                 ..memory.clone()
             };
-            Ok(vec![memory, dossier])
+            let secondary = crate::storage::GraphRelatedEntry {
+                derived_object_id: "secondary-dossier".into(),
+                title: Some("Secondary Rust".into()),
+                ..dossier.clone()
+            };
+            Ok(vec![memory, dossier, secondary])
         }
 
         fn load_object_by_id(
@@ -1292,15 +1299,23 @@ fn tools_list_includes_subject_context_tools_and_handles_structured_responses() 
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
+    let secondary = topic_resp["structuredContent"]["living_dossiers"][1]["body_text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(secondary, format!("{}…", "🦀".repeat(1024)));
+    assert!(topic_resp["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(secondary));
     let summaries = topic_resp["structuredContent"]["summaries"]
         .as_array()
         .unwrap();
     assert_eq!(summaries.len(), 2);
     for summary in summaries {
         let expected = if summary["scope_type"] == "global" {
-            2000
+            1025
         } else {
             513
         };

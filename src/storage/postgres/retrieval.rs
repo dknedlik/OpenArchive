@@ -1444,8 +1444,8 @@ pub fn get_related_objects(
                 d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
                 d.title, d.body_text,
                 al.link_type, al.predicate, al.confidence_score::double precision, al.rationale,
-                to_char(al.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
-                to_char(al.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
+                to_char(COALESCE(al.valid_from, d.valid_from) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS valid_from,
+                to_char(COALESCE(al.valid_to, d.valid_to) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS valid_to,
                 to_char(al.invalidated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS invalidated_at,
                 CASE WHEN al.target_object_id = $1 AND al.link_type = 'about'
                         AND al.predicate = 'living_dossier' AND al.invalidated_at IS NULL
@@ -1453,17 +1453,18 @@ pub fn get_related_objects(
                         AND d.scope_type = 'global' AND d.origin_kind = 'inferred'
                        AND d.artifact_id IS NULL AND d.scope_id = al.target_object_id
                         AND d.candidate_key = 'dossier:' || al.target_object_id
-                       THEN 1 ELSE 0 END AS canonical_living_dossier
+                       THEN 1 ELSE 0 END AS canonical_living_dossier, to_char(COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
          FROM oa_archive_link al
          JOIN oa_derived_object d
            ON d.derived_object_id = CASE
                 WHEN al.source_object_id = $1 THEN al.target_object_id
                 ELSE al.source_object_id
               END
+         LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
          WHERE (al.source_object_id = $1 OR al.target_object_id = $1)
            {active_filter}
          ORDER BY canonical_living_dossier DESC,
-                      al.created_at DESC, al.archive_link_id ASC
+                      COALESCE(d.valid_from, a.ended_at, a.started_at, a.captured_at, al.created_at) DESC, al.archive_link_id ASC
          LIMIT $2"
     );
 
@@ -1526,6 +1527,7 @@ pub fn get_related_objects(
             valid_from: row.get(12),
             valid_to: row.get(13),
             invalidated_at: row.get(14),
+            source_timestamp: row.get(16),
             canonical_living_dossier: row.get::<_, i32>(15) == 1,
         });
     }
@@ -1537,11 +1539,12 @@ pub fn get_related_objects(
         let candidate_rows = client
             .query(
                 "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
-                        d.title, d.body_text
+                        d.title, d.body_text, to_char(COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(d.valid_from AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(d.valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
                  FROM oa_derived_object source
                  JOIN oa_derived_object d
                    ON d.candidate_key = source.candidate_key
                   AND d.derived_object_id <> source.derived_object_id
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
                  WHERE source.derived_object_id = $1
                    AND COALESCE(source.candidate_key, '') <> ''
                    AND d.object_status = 'active'
@@ -1584,8 +1587,9 @@ pub fn get_related_objects(
                 predicate: None,
                 confidence_score: None,
                 rationale: None,
-                valid_from: None,
-                valid_to: None,
+                source_timestamp: row.get(6),
+                valid_from: row.get(7),
+                valid_to: row.get(8),
                 invalidated_at: None,
                 canonical_living_dossier: false,
             });

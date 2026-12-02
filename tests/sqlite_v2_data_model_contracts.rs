@@ -2452,3 +2452,57 @@ fn consolidate_dry_run_preserves_sqlite_journal_mode() {
         .unwrap();
     assert_eq!(mode, "delete");
 }
+
+#[test]
+fn consolidation_memory_observes_artifact_time_and_creation_fallback() {
+    let db = TempSqliteDb::create("consolidation_time");
+    let artifact = seed_imported_artifact(&db.config, "temporal-memory");
+    let store = SqliteDerivedMetadataStore::new(db.config.clone());
+    consolidation::seed_memory(&store, &artifact, 0, OriginKind::Inferred);
+    let conn = open_archive::sqlite_db::connect(&db.config).unwrap();
+    let load = || {
+        store
+            .load_consolidation_material(consolidation::ENTITY_ID, 10)
+            .unwrap()
+            .unwrap()
+            .memories
+            .remove(0)
+    };
+    for (started, ended, captured, expected) in [
+        (
+            Some("2020-01-01T00:00:00Z"),
+            Some("2020-02-01T00:00:00Z"),
+            Some("2021-01-01T00:00:00Z"),
+            "2020-02-01T00:00:00.000Z",
+        ),
+        (
+            Some("2020-01-01T00:00:00Z"),
+            None,
+            Some("2021-01-01T00:00:00Z"),
+            "2020-01-01T00:00:00.000Z",
+        ),
+        (
+            None,
+            None,
+            Some("2021-01-01T00:00:00Z"),
+            "2021-01-01T00:00:00.000Z",
+        ),
+    ] {
+        conn.execute("UPDATE oa_artifact SET started_at = ?1, ended_at = ?2, captured_at = ?3 WHERE artifact_id = ?4", rusqlite::params![started, ended, captured, artifact]).unwrap();
+        conn.execute("UPDATE oa_derived_object SET created_at = '2019-01-01T00:00:00Z', valid_from = '2000-01-01T00:00:00Z', valid_to = '9999-01-01T00:00:00Z' WHERE derived_object_id = 'dossier-contract-memory-0'", []).unwrap();
+        let memory = load();
+        assert_eq!(memory.observed_at.as_deref(), Some(expected));
+        assert_eq!(
+            memory.valid_from.as_deref(),
+            Some("2000-01-01T00:00:00.000Z")
+        );
+        assert_eq!(memory.valid_to.as_deref(), Some("9999-01-01T00:00:00.000Z"));
+    }
+    // Exercise the defensive creation-time fallback when the artifact join has no row.
+    conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+    conn.execute("UPDATE oa_derived_object SET artifact_id = 'missing-artifact' WHERE derived_object_id = 'dossier-contract-memory-0'", []).unwrap();
+    assert_eq!(
+        load().observed_at.as_deref(),
+        Some("2019-01-01T00:00:00.000Z")
+    );
+}

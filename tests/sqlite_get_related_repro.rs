@@ -212,10 +212,14 @@ fn get_related_objects_explain_query_plan() {
          JOIN oa_derived_object d ON d.derived_object_id = CASE \
             WHEN al.source_object_id = ?1 THEN al.target_object_id \
             ELSE al.source_object_id END \
+         LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id \
          WHERE (al.source_object_id = ?1 OR al.target_object_id = ?1) \
            AND d.object_status = 'active' \
-         ORDER BY d.derived_object_id ASC LIMIT ?2",
+         ORDER BY COALESCE(d.valid_from, a.ended_at, a.started_at, a.captured_at, al.created_at) DESC, al.archive_link_id LIMIT ?2",
     ) {
+        assert!(!line.contains("SCAN al"), "incident edges must use indexes: {line}");
+        assert!(!line.contains("SCAN d"), "neighbors must use primary keys: {line}");
+        assert!(!line.contains("SCAN a"), "artifacts must use primary keys: {line}");
         eprintln!("  {line}");
     }
     eprintln!("=== candidate_key plan ===");
@@ -272,4 +276,43 @@ fn get_related_objects_for_object_with_null_candidate_key_terminates() {
     );
     assert!(elapsed < Duration::from_secs(1));
     assert!(result.is_empty());
+}
+
+#[test]
+fn graph_neighbors_use_conversation_recency_and_coalesced_validity() {
+    let db = TempSqliteDb::create();
+    let conn = db.connection();
+    let source = seed_corpus(&conn, 10, 2);
+    conn.execute("UPDATE oa_artifact SET started_at = '2020-01-01T00:00:00Z', ended_at = '2020-02-01T00:00:00Z'", []).unwrap();
+    conn.execute("UPDATE oa_derived_object SET valid_from = '2021-01-01T00:00:00Z', valid_to = '2099-01-01T00:00:00Z' WHERE derived_object_id = 'd-3'", []).unwrap();
+    conn.execute("UPDATE oa_archive_link SET created_at = '2025-01-01T00:00:00Z' WHERE target_object_id = 'd-1'", []).unwrap();
+    let store = SqliteRetrievalReadStore::new(db.config.clone());
+    let neighbors = store.get_related_objects(&source, false, 10).unwrap();
+    assert_eq!(neighbors[0].derived_object_id, "d-3");
+    assert_eq!(
+        neighbors[0].source_timestamp.as_deref(),
+        Some("2020-02-01T00:00:00.000Z")
+    );
+    assert_eq!(
+        neighbors[0].valid_from.as_deref(),
+        Some("2021-01-01T00:00:00.000Z")
+    );
+    assert_eq!(
+        neighbors[0].valid_to.as_deref(),
+        Some("2099-01-01T00:00:00.000Z")
+    );
+    conn.execute("UPDATE oa_archive_link SET valid_from = '2022-01-01T00:00:00Z' WHERE target_object_id = 'd-3'", []).unwrap();
+    let neighbors = store.get_related_objects(&source, false, 10).unwrap();
+    assert_eq!(
+        neighbors[0].valid_from.as_deref(),
+        Some("2022-01-01T00:00:00.000Z")
+    );
+    let fallback = neighbors
+        .iter()
+        .find(|entry| entry.relation_kind == "shared_candidate_key")
+        .unwrap();
+    assert_eq!(
+        fallback.source_timestamp.as_deref(),
+        Some("2020-02-01T00:00:00.000Z")
+    );
 }

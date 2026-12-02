@@ -263,6 +263,8 @@ pub trait VectorSearchStore: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct GraphRelatedEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_timestamp: Option<String>,
     #[serde(skip)]
     pub canonical_living_dossier: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -16,7 +16,7 @@ use crate::config::remote_mcp::{has_userinfo, loopback_http};
 
 const DOCUMENT_LIMIT: u64 = 64 * 1024;
 
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum AuthMethod {
     None,
@@ -24,11 +24,24 @@ pub(super) enum AuthMethod {
     ClientSecretBasic,
 }
 
+impl AuthMethod {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "none" => Some(Self::None),
+            "client_secret_post" => Some(Self::ClientSecretPost),
+            "client_secret_basic" => Some(Self::ClientSecretBasic),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Metadata {
     pub client_id: Option<String>,
     pub redirect_uris: Vec<String>,
-    pub token_endpoint_auth_method: Option<AuthMethod>,
+    pub token_endpoint_auth_method: Option<String>,
+    #[serde(default)]
+    pub token_endpoint_auth_methods_supported: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -52,6 +65,14 @@ impl Client {
 
 impl Metadata {
     pub fn validate(self, default_auth: AuthMethod) -> Option<Client> {
+        let token_endpoint_auth_method = match self.token_endpoint_auth_method.as_deref() {
+            Some(method) => AuthMethod::parse(method)?,
+            None => default_auth,
+        };
+        self.validate_with_auth(token_endpoint_auth_method)
+    }
+
+    fn validate_with_auth(self, token_endpoint_auth_method: AuthMethod) -> Option<Client> {
         if self.redirect_uris.is_empty()
             || self.redirect_uris.len() > 32
             || !self.redirect_uris.iter().all(|uri| redirect_valid(uri))
@@ -60,7 +81,7 @@ impl Metadata {
         }
         Some(Client {
             redirect_uris: self.redirect_uris,
-            token_endpoint_auth_method: self.token_endpoint_auth_method.unwrap_or(default_auth),
+            token_endpoint_auth_method,
             registered_at: 0,
             registration_order: 0,
             approved: false,
@@ -242,6 +263,8 @@ fn fetch_document(url: &Url, deadline: Instant) -> Option<Vec<u8>> {
         .build()
         .ok()?
         .get(url.clone())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::USER_AGENT, "OpenArchive-MCP/1.0")
         .send()
         .ok()?;
     if !document_response_accepted(response.status(), response.content_length()) {
@@ -262,19 +285,38 @@ fn fetch_document(url: &Url, deadline: Instant) -> Option<Vec<u8>> {
 
 pub(super) fn fetch_client(fetcher: &dyn CimdFetcher, id: &str) -> Option<Client> {
     let url = client_document_url(id)?;
-    let bytes = fetcher.fetch(&url)?;
+    let Some(bytes) = fetcher.fetch(&url) else {
+        log::warn!("remote MCP CIMD fetch failed for client_id={id}");
+        return None;
+    };
     if bytes.len() as u64 > DOCUMENT_LIMIT {
+        log::warn!("remote MCP CIMD document exceeded limit for client_id={id}");
         return None;
     }
-    let metadata: Metadata = serde_json::from_slice(&bytes).ok()?;
-    if metadata.client_id.as_deref() != Some(id)
+    let metadata: Metadata = match serde_json::from_slice(&bytes) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            log::warn!("remote MCP CIMD metadata parse failed for client_id={id}: {error}");
+            return None;
+        }
+    };
+    let supports_none = metadata
+        .token_endpoint_auth_method
+        .as_deref()
+        .is_none_or(|method| method == "none")
         || metadata
-            .token_endpoint_auth_method
-            .is_some_and(|method| method != AuthMethod::None)
-    {
+            .token_endpoint_auth_methods_supported
+            .iter()
+            .any(|method| method == "none");
+    if metadata.client_id.as_deref() != Some(id) || !supports_none {
+        log::warn!(
+            "remote MCP CIMD metadata rejected for client_id={id}: auth_method={:?} supported={:?}",
+            metadata.token_endpoint_auth_method,
+            metadata.token_endpoint_auth_methods_supported
+        );
         return None;
     }
-    metadata.validate(AuthMethod::None)
+    metadata.validate_with_auth(AuthMethod::None)
 }
 
 #[cfg(test)]
@@ -359,5 +401,37 @@ mod tests {
         ] {
             assert!(redirect_valid(valid), "{valid}");
         }
+    }
+
+    #[test]
+    fn cimd_accepts_public_auth_advertised_in_methods_supported() {
+        struct StaticFetcher(&'static [u8]);
+        impl CimdFetcher for StaticFetcher {
+            fn fetch(&self, _url: &Url) -> Option<Vec<u8>> {
+                Some(self.0.to_vec())
+            }
+        }
+
+        let chatgpt_id = "https://chatgpt.com/oauth/client.json";
+        let chatgpt_doc = br#"{
+            "client_id": "https://chatgpt.com/oauth/client.json",
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"]
+        }"#;
+        let client = fetch_client(&StaticFetcher(chatgpt_doc), chatgpt_id).unwrap();
+        assert_eq!(client.token_endpoint_auth_method, AuthMethod::None);
+        assert_eq!(
+            client.redirect_uris,
+            vec!["https://chatgpt.com/connector_platform_oauth_redirect"]
+        );
+
+        let private_only_doc = br#"{
+            "client_id": "https://chatgpt.com/oauth/client.json",
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            "token_endpoint_auth_method": "private_key_jwt",
+            "token_endpoint_auth_methods_supported": ["private_key_jwt"]
+        }"#;
+        assert!(fetch_client(&StaticFetcher(private_only_doc), chatgpt_id).is_none());
     }
 }

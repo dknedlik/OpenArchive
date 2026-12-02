@@ -438,6 +438,7 @@ impl ConsolidationQueries for OracleConsolidationQueries<'_> {
         value: &str,
     ) -> StorageResult<Vec<[Option<String>; N]>> {
         let sql = sql
+            .replace("@text_observed", "TO_CHAR(SYS_EXTRACT_UTC(COALESCE(a.ended_at, a.started_at, a.captured_at, m.created_at)), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9\"Z\"')")
             .replace("@id", ":id")
             .replace(
                 "@fingerprint",
@@ -447,11 +448,11 @@ impl ConsolidationQueries for OracleConsolidationQueries<'_> {
             .replace("@now", "SYSTIMESTAMP")
             .replace(
                 "@text_m_from",
-                "TO_CHAR(SYS_EXTRACT_UTC(m.valid_from), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+                "TO_CHAR(SYS_EXTRACT_UTC(m.valid_from), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9\"Z\"')",
             )
             .replace(
                 "@text_m_to",
-                "TO_CHAR(SYS_EXTRACT_UTC(m.valid_to), 'YYYY-MM-DD HH24:MI:SS.FF9')",
+                "TO_CHAR(SYS_EXTRACT_UTC(m.valid_to), 'YYYY-MM-DD\"T\"HH24:MI:SS.FF9\"Z\"')",
             )
             .replace(
                 "@text_l_from",

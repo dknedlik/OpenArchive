@@ -454,6 +454,7 @@ impl<C: postgres::GenericClient> ConsolidationQueries for PostgresConsolidationQ
         value: &str,
     ) -> StorageResult<Vec<[Option<String>; N]>> {
         let sql = sql
+            .replace("@text_observed", "TO_CHAR(COALESCE(a.ended_at, a.started_at, a.captured_at, m.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')")
             .replace("@id", "$1")
             .replace(
                 "@fingerprint",
@@ -463,11 +464,11 @@ impl<C: postgres::GenericClient> ConsolidationQueries for PostgresConsolidationQ
             .replace("@now", "CURRENT_TIMESTAMP")
             .replace(
                 "@text_m_from",
-                "TO_CHAR(m.valid_from AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')",
+                "TO_CHAR(m.valid_from AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
             )
             .replace(
                 "@text_m_to",
-                "TO_CHAR(m.valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')",
+                "TO_CHAR(m.valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
             )
             .replace(
                 "@text_l_from",

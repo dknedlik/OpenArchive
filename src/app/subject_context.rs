@@ -140,7 +140,7 @@ impl SubjectContextService {
         let neighbors = self.store.get_related_objects(
             &entity.derived_object_id,
             request.include_history,
-            limit,
+            limit.saturating_mul(4).clamp(limit, 160),
         )?;
         let mut living_dossier = None;
         let mut memories = Vec::new();
@@ -159,6 +159,15 @@ impl SubjectContextService {
         if let Some(dossier) = &living_dossier {
             summaries.retain(|summary| summary.derived_object_id != dossier.derived_object_id);
         }
+        memories = diversify_artifacts(memories, limit);
+        summaries = diversify_artifacts(summaries, limit);
+        related_entities.truncate(limit);
+        alternates.retain(|alternate| {
+            alternate.derived_object_id != entity.derived_object_id
+                && !related_entities
+                    .iter()
+                    .any(|related| related.derived_object_id == alternate.derived_object_id)
+        });
         let mut ids = vec![entity.derived_object_id.clone()];
         ids.extend(
             memories
@@ -278,6 +287,40 @@ impl SubjectContextService {
 fn dedup(ids: &mut Vec<String>) {
     let mut seen = HashSet::new();
     ids.retain(|id| seen.insert(id.clone()));
+}
+
+/// Keep artifact first-appearance order while taking one item per artifact each pass.
+fn diversify_artifacts(entries: Vec<GraphRelatedEntry>, limit: usize) -> Vec<GraphRelatedEntry> {
+    let mut buckets: Vec<(
+        Option<String>,
+        std::collections::VecDeque<GraphRelatedEntry>,
+    )> = Vec::new();
+    for entry in entries {
+        if let Some((_, bucket)) = buckets.iter_mut().find(|(id, _)| *id == entry.artifact_id) {
+            bucket.push_back(entry);
+        } else {
+            buckets.push((
+                entry.artifact_id.clone(),
+                std::collections::VecDeque::from([entry]),
+            ));
+        }
+    }
+    let mut selected = Vec::new();
+    while selected.len() < limit {
+        let before = selected.len();
+        for (_, bucket) in &mut buckets {
+            if let Some(entry) = bucket.pop_front() {
+                selected.push(entry);
+            }
+            if selected.len() == limit {
+                break;
+            }
+        }
+        if selected.len() == before {
+            break;
+        }
+    }
+    selected
 }
 
 #[cfg(test)]
@@ -436,6 +479,7 @@ mod tests {
         link_type: ArchiveLinkType,
     ) -> GraphRelatedEntry {
         GraphRelatedEntry {
+            source_timestamp: None,
             canonical_living_dossier: false,
             archive_link_id: Some(link_id.to_string()),
             direction: Some(LinkDirection::Incoming),
@@ -541,6 +585,96 @@ mod tests {
     }
 
     #[test]
+    fn entity_context_diversifies_artifacts_without_bucket_starvation() {
+        let mut fixture = Arc::try_unwrap(sample_store()).ok().unwrap();
+        fixture.related.clear();
+        for kind in [
+            DerivedObjectType::Entity,
+            DerivedObjectType::Memory,
+            DerivedObjectType::Summary,
+        ] {
+            for artifact in 0..14 {
+                for item in 0..1 {
+                    let id = format!("{kind:?}-{artifact}-{item}");
+                    let mut entry = sample_related(
+                        &id,
+                        &id,
+                        kind,
+                        ObjectStatus::Active,
+                        ArchiveLinkType::About,
+                    );
+                    entry.artifact_id = Some(format!("artifact-{artifact}"));
+                    fixture.related.push(entry);
+                }
+            }
+        }
+        // Interleave object kinds so the bounded candidate pool contains all buckets.
+        fixture
+            .related
+            .sort_by_key(|entry| entry.artifact_id.clone());
+        let alternate = fixture
+            .objects
+            .iter()
+            .find(|object| object.derived_object_id == "ent-2")
+            .unwrap()
+            .clone();
+        fixture.related[0].derived_object_id = alternate.derived_object_id;
+        fixture.related[0].derived_object_type = DerivedObjectType::Entity;
+        let response = SubjectContextService::new(Arc::new(fixture), None)
+            .get_entity_context(EntityContextRequest {
+                query: Some("OpenArchive".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(response.related_entities.len(), 10);
+        for entries in [&response.memories, &response.summaries] {
+            assert_eq!(entries.len(), 10);
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| &entry.artifact_id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                10
+            );
+        }
+        assert!(response.alternate_entities.is_empty());
+    }
+
+    #[test]
+    fn artifact_round_robin_represents_ten_of_fourteen_artifacts() {
+        let mut entries = Vec::new();
+        for artifact in 0..14 {
+            for item in 0..8 {
+                let id = format!("memory-{artifact}-{item}");
+                let mut entry = sample_related(
+                    &id,
+                    &id,
+                    DerivedObjectType::Memory,
+                    ObjectStatus::Active,
+                    ArchiveLinkType::About,
+                );
+                entry.artifact_id = Some(format!("artifact-{artifact}"));
+                entries.push(entry);
+            }
+        }
+        let selected = diversify_artifacts(entries, 10);
+        assert_eq!(selected.len(), 10);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|entry| &entry.artifact_id)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            10
+        );
+        assert!(selected
+            .iter()
+            .all(|entry| entry.derived_object_id.ends_with("-0")));
+    }
+
+    #[test]
     fn entity_context_resolves_by_id_key_query_and_honors_history() {
         let svc = SubjectContextService::new(sample_store(), None);
 
@@ -579,8 +713,7 @@ mod tests {
             })
             .expect("resolve by query");
         assert!(by_query.found);
-        assert_eq!(by_query.alternate_entities.len(), 1);
-        assert_eq!(by_query.alternate_entities[0].derived_object_id, "ent-2");
+        assert!(by_query.alternate_entities.is_empty());
         assert_eq!(by_query.memories.len(), 2);
     }
 

@@ -617,6 +617,7 @@ impl ConsolidationQueries for SqliteConsolidationQueries<'_> {
         value: &str,
     ) -> StorageResult<Vec<[Option<String>; N]>> {
         let sql = sql
+            .replace("@text_observed", "strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(a.ended_at, a.started_at, a.captured_at, m.created_at))")
             .replace("@id", "?1")
             .replace(
                 "@fingerprint",
@@ -624,8 +625,8 @@ impl ConsolidationQueries for SqliteConsolidationQueries<'_> {
             )
             .replace("@time", "julianday")
             .replace("@now", "julianday('now')")
-            .replace("@text_m_from", "m.valid_from")
-            .replace("@text_m_to", "m.valid_to")
+            .replace("@text_m_from", "strftime('%Y-%m-%dT%H:%M:%fZ', m.valid_from)")
+            .replace("@text_m_to", "strftime('%Y-%m-%dT%H:%M:%fZ', m.valid_to)")
             .replace("@text_l_from", "l.valid_from")
             .replace("@text_l_to", "l.valid_to");
         let query = || {

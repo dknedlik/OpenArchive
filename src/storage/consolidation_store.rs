@@ -24,6 +24,12 @@ pub struct ConsolidationObject {
 pub struct ConsolidationMemory {
     pub object: ConsolidationObject,
     pub artifact_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -389,15 +395,17 @@ fn load_material_inner(
             WHERE l.link_type IN ('contradicts', 'supersedes') AND l.invalidated_at IS NULL
          )
          SELECT m.derived_object_id, m.title, m.body_text, m.artifact_id,
-                d.artifact_id, d.target_id, d.link_type, d.predicate
+                d.artifact_id, d.target_id, d.link_type, d.predicate,
+                @text_observed, @text_m_from, @text_m_to
          FROM selected_memories src JOIN oa_derived_object m ON m.derived_object_id = src.derived_object_id
+         LEFT JOIN oa_artifact a ON a.artifact_id = m.artifact_id
          JOIN details d ON d.derived_object_id = src.derived_object_id
          ORDER BY src.rn, d.target_rank, d.link_type, d.detail_id"
     );
     let mut memories: Vec<ConsolidationMemory> = Vec::new();
     let mut relations = Vec::new();
-    for [id, title, body_text, artifact_id, support_id, target, link_type, predicate] in
-        db.query::<8>(&details_sql, entity_id)?
+    for [id, title, body_text, artifact_id, support_id, target, link_type, predicate, observed_at, valid_from, valid_to] in
+        db.query::<11>(&details_sql, entity_id)?
     {
         let id = required(id, "memory ID")?;
         if let Some(target) = target {
@@ -416,13 +424,16 @@ fn load_material_inner(
                     title,
                     body_text,
                 },
+                observed_at,
+                valid_from,
+                valid_to,
                 artifact_ids: artifact_id.into_iter().chain(support_id).collect(),
             });
         }
     }
     let fingerprint = format!(
         "{:x}",
-        Sha256::digest(json!([2, entity, evidence, memories, relations]).to_string())
+        Sha256::digest(json!([3, entity, evidence, memories, relations]).to_string())
     );
     Ok(Some(ConsolidationMaterial {
         entity,
@@ -709,5 +720,35 @@ pub(crate) fn storage_error(
     StorageError::Consolidation {
         operation,
         source: Box::new(source),
+    }
+}
+
+#[cfg(test)]
+mod temporal_serialization_tests {
+    use super::*;
+    #[test]
+    fn memory_temporal_fields_are_optional() {
+        let mut memory = ConsolidationMemory {
+            object: ConsolidationObject {
+                id: "m".into(),
+                title: None,
+                body_text: None,
+            },
+            artifact_ids: BTreeSet::new(),
+            observed_at: None,
+            valid_from: None,
+            valid_to: None,
+        };
+        let value = serde_json::to_value(&memory).unwrap();
+        for key in ["observed_at", "valid_from", "valid_to"] {
+            assert!(value.get(key).is_none());
+        }
+        memory.observed_at = Some("2026-01-01T00:00:00Z".into());
+        memory.valid_from = memory.observed_at.clone();
+        memory.valid_to = Some("2027-01-01T00:00:00Z".into());
+        let value = serde_json::to_value(&memory).unwrap();
+        assert_eq!(value["observed_at"], memory.observed_at.unwrap());
+        assert_eq!(value["valid_from"], memory.valid_from.unwrap());
+        assert_eq!(value["valid_to"], memory.valid_to.unwrap());
     }
 }

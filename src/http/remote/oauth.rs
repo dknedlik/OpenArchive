@@ -218,6 +218,7 @@ impl RemoteMcpRuntime {
         let client_id = form_value(&form, "client_id");
         let redirect_uri = form_value(&form, "redirect_uri");
         let Some(client) = self.client(client_id) else {
+            log::warn!("remote MCP authorize rejected: invalid_client client_id={client_id:?}");
             return oauth_error(400, "invalid_client");
         };
         if !redirect_valid(redirect_uri)
