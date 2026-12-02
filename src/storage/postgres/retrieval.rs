@@ -1153,7 +1153,7 @@ pub fn load_object_by_id(
                     to_char(d.created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS created_at,
                     to_char(d.valid_from, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_from,
                     to_char(d.valid_to, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS valid_to,
-                    to_char(COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at), 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
+                    to_char(CASE WHEN d.artifact_id IS NOT NULL THEN COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) ELSE COALESCE((SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id WHERE s.derived_object_id = d.derived_object_id), d.created_at) END, 'YYYY-MM-DD\"T\"HH24:MI:SS.USOF') AS source_timestamp,
                     (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id)::bigint AS support_count,
                     CASE d.derived_object_type WHEN 'memory' THEN d.object_json->>'memory_type'
                          WHEN 'entity' THEN d.object_json->>'entity_type' END AS object_subtype
@@ -1453,7 +1453,7 @@ pub fn get_related_objects(
                         AND d.scope_type = 'global' AND d.origin_kind = 'inferred'
                        AND d.artifact_id IS NULL AND d.scope_id = al.target_object_id
                         AND d.candidate_key = 'dossier:' || al.target_object_id
-                       THEN 1 ELSE 0 END AS canonical_living_dossier, to_char(COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+                       THEN 1 ELSE 0 END AS canonical_living_dossier, to_char(CASE WHEN d.artifact_id IS NOT NULL THEN COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) ELSE COALESCE(al.valid_from, (SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s1 JOIN oa_object_support s2 ON s2.artifact_id = s1.artifact_id JOIN oa_artifact sa ON sa.artifact_id = s1.artifact_id WHERE s1.derived_object_id = al.source_object_id AND s2.derived_object_id = al.target_object_id), (SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id WHERE s.derived_object_id = d.derived_object_id), d.created_at) END AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
          FROM oa_archive_link al
          JOIN oa_derived_object d
            ON d.derived_object_id = CASE
@@ -1464,7 +1464,7 @@ pub fn get_related_objects(
          WHERE (al.source_object_id = $1 OR al.target_object_id = $1)
            {active_filter}
          ORDER BY canonical_living_dossier DESC,
-                      COALESCE(d.valid_from, a.ended_at, a.started_at, a.captured_at, al.created_at) DESC, al.archive_link_id ASC
+                      COALESCE(d.valid_from, CASE WHEN d.artifact_id IS NOT NULL THEN COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) ELSE COALESCE(al.valid_from, (SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s1 JOIN oa_object_support s2 ON s2.artifact_id = s1.artifact_id JOIN oa_artifact sa ON sa.artifact_id = s1.artifact_id WHERE s1.derived_object_id = al.source_object_id AND s2.derived_object_id = al.target_object_id), (SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id WHERE s.derived_object_id = d.derived_object_id), d.created_at) END, al.created_at) DESC, al.archive_link_id ASC
          LIMIT $2"
     );
 
@@ -1539,7 +1539,7 @@ pub fn get_related_objects(
         let candidate_rows = client
             .query(
                 "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
-                        d.title, d.body_text, to_char(COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(d.valid_from AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(d.valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+                        d.title, d.body_text, to_char(CASE WHEN d.artifact_id IS NOT NULL THEN COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) ELSE COALESCE((SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id WHERE s.derived_object_id = d.derived_object_id), d.created_at) END AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(d.valid_from AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), to_char(d.valid_to AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
                  FROM oa_derived_object source
                  JOIN oa_derived_object d
                    ON d.candidate_key = source.candidate_key

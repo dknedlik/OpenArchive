@@ -961,7 +961,7 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
                         AND d.scope_type = 'global' AND d.origin_kind = 'inferred'
                        AND d.artifact_id IS NULL AND d.scope_id = al.target_object_id
                         AND d.candidate_key = 'dossier:' || al.target_object_id
-                       THEN 1 ELSE 0 END AS canonical_living_dossier, strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at))
+                       THEN 1 ELSE 0 END AS canonical_living_dossier, strftime('%Y-%m-%dT%H:%M:%fZ', CASE WHEN d.artifact_id IS NOT NULL THEN COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) ELSE COALESCE(al.valid_from, (SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s1 JOIN oa_object_support s2 ON s2.artifact_id = s1.artifact_id JOIN oa_artifact sa ON sa.artifact_id = s1.artifact_id WHERE s1.derived_object_id = al.source_object_id AND s2.derived_object_id = al.target_object_id), (SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id WHERE s.derived_object_id = d.derived_object_id), d.created_at) END)
              FROM oa_archive_link al
              JOIN oa_derived_object d
                ON d.derived_object_id = CASE
@@ -972,7 +972,7 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
              WHERE (al.source_object_id = ?1 OR al.target_object_id = ?1)
                {active_filter}
              ORDER BY canonical_living_dossier DESC,
-                      COALESCE(d.valid_from, a.ended_at, a.started_at, a.captured_at, al.created_at) DESC, al.archive_link_id ASC
+                      COALESCE(d.valid_from, CASE WHEN d.artifact_id IS NOT NULL THEN COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) ELSE COALESCE(al.valid_from, (SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s1 JOIN oa_object_support s2 ON s2.artifact_id = s1.artifact_id JOIN oa_artifact sa ON sa.artifact_id = s1.artifact_id WHERE s1.derived_object_id = al.source_object_id AND s2.derived_object_id = al.target_object_id), (SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id WHERE s.derived_object_id = d.derived_object_id), d.created_at) END, al.created_at) DESC, al.archive_link_id ASC
              LIMIT ?2"
         );
         let mut archive_stmt = connection
@@ -1039,7 +1039,7 @@ impl DerivedObjectSearchStore for SqliteRetrievalReadStore {
             sql_params.push(remaining.to_string());
             let sql = format!(
                 "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.object_status,
-                        d.title, d.body_text, strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at)), strftime('%Y-%m-%dT%H:%M:%fZ', d.valid_from), strftime('%Y-%m-%dT%H:%M:%fZ', d.valid_to)
+                        d.title, d.body_text, strftime('%Y-%m-%dT%H:%M:%fZ', CASE WHEN d.artifact_id IS NOT NULL THEN COALESCE(a.ended_at, a.started_at, a.captured_at, d.created_at) ELSE COALESCE((SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id WHERE s.derived_object_id = d.derived_object_id), d.created_at) END), strftime('%Y-%m-%dT%H:%M:%fZ', d.valid_from), strftime('%Y-%m-%dT%H:%M:%fZ', d.valid_to)
                  FROM oa_derived_object source
                  JOIN oa_derived_object d
                    ON d.candidate_key = source.candidate_key
@@ -1191,7 +1191,7 @@ impl DerivedObjectLookupStore for SqliteRetrievalReadStore {
                 "SELECT d.derived_object_id, d.artifact_id, d.derived_object_type, d.origin_kind,
                         d.scope_type, d.title, d.body_text, d.candidate_key, d.confidence_score,
                         d.created_at, d.valid_from, d.valid_to,
-                        COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) AS source_timestamp,
+                        CASE WHEN d.artifact_id IS NOT NULL THEN COALESCE(a.ended_at, a.started_at, a.created_at_source, a.captured_at, d.valid_from, d.created_at) ELSE COALESCE((SELECT MAX(COALESCE(sa.ended_at, sa.started_at, sa.captured_at)) FROM oa_object_support s JOIN oa_artifact sa ON sa.artifact_id = s.artifact_id WHERE s.derived_object_id = d.derived_object_id), d.created_at) END AS source_timestamp,
                         (SELECT COUNT(DISTINCT s.artifact_id) FROM oa_object_support s WHERE s.derived_object_id = d.derived_object_id) AS support_count,
                         CASE d.derived_object_type WHEN 'memory' THEN json_extract(d.object_json, '$.memory_type')
                              WHEN 'entity' THEN json_extract(d.object_json, '$.entity_type') END AS object_subtype

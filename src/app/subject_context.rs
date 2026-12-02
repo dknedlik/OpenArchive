@@ -137,6 +137,19 @@ impl SubjectContextService {
         let Some(entity) = entity else {
             return Ok(EntityContextResponse::not_found());
         };
+        // Search projections stay inexpensive; refresh only the selected global entity.
+        let entity = if entity.artifact_id.is_none()
+            && request
+                .derived_object_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            self.store
+                .load_object_by_id(&entity.derived_object_id)?
+                .unwrap_or(entity)
+        } else {
+            entity
+        };
         let neighbors = self.store.get_related_objects(
             &entity.derived_object_id,
             request.include_history,
