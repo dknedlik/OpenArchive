@@ -65,5 +65,5 @@ if [[ ! -f "${WALLET_DIR}/ewallet.pem" || ! -f "${WALLET_DIR}/tnsnames.ora" ]]; 
 fi
 
 cd "${APP_DIR}"
-"${APP_DIR}/open_archive" migrate
+OA_ORACLE_CALL_TIMEOUT_MS=600000 "${APP_DIR}/open_archive" migrate
 exec "${APP_DIR}/open_archive" serve

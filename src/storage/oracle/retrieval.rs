@@ -24,8 +24,8 @@ use super::{invalid_write, read_statement, OracleArchiveRetrievalStore};
 
 /// Oracle 26ai read models backed by relational data and native vectors.
 ///
-/// Lexical queries count matching bound tokens directly in SQL, so matches
-/// are visible after commit without Oracle Text indexing or stopword rules.
+/// Lexical body queries use Oracle Text indexes synchronized on commit with
+/// an empty stoplist; short metadata fields use bound substring tokens.
 pub struct OracleRetrievalReadStore {
     config: OracleConfig,
 }
@@ -154,17 +154,16 @@ fn decode_object(
     })
 }
 
-// Bound tokens give short words, stopwords, and punctuation the same treatment
-// in every query. JSON_TABLE exposes the tokens without Oracle Text query syntax.
+// Metadata substring matching uses the same tokenization as indexed body queries.
 const TOKENS: &str = "WITH tokens AS (
     SELECT token FROM JSON_TABLE(:tokens, '$[*]' COLUMNS (token VARCHAR2(4000) PATH '$'))
 )";
 const OBJECT_TOKEN_MATCH: &str = "
-    INSTR(LOWER(d.title), q.token) > 0 OR INSTR(LOWER(d.body_text), q.token) > 0
+    INSTR(LOWER(d.title), q.token) > 0
     OR (d.derived_object_type = 'summary' AND EXISTS (
         SELECT 1 FROM JSON_TABLE(d.object_json, '$.classifications[*]' COLUMNS (
-            tag_type CLOB PATH '$.classification_type',
-            tag_value CLOB PATH '$.classification_value'
+            tag_type VARCHAR2(4000) PATH '$.classification_type',
+            tag_value VARCHAR2(4000) PATH '$.classification_value'
         )) c
         WHERE INSTR(LOWER(c.tag_type), q.token) > 0 OR INSTR(LOWER(c.tag_value), q.token) > 0
     ))";
@@ -202,6 +201,25 @@ fn search_tokens(query: &str) -> String {
     }
     json.push(']');
     json
+}
+
+// Brace escaping keeps user tokens literal, including Oracle Text operators.
+fn oracle_text_query(query: &str) -> Option<String> {
+    const MAX_QUERY_BYTES: usize = 3800;
+    let tokens: Vec<String> = serde_json::from_str(&search_tokens(query))
+        .expect("search_tokens always produces a JSON string array");
+    let mut expression = String::new();
+    for token in tokens {
+        let separator = if expression.is_empty() { "" } else { " , " };
+        if expression.len() + separator.len() + token.len() + 2 > MAX_QUERY_BYTES {
+            continue;
+        }
+        expression.push_str(separator);
+        expression.push('{');
+        expression.push_str(&token);
+        expression.push('}');
+    }
+    (!expression.is_empty()).then_some(expression)
 }
 
 fn token_count(matches: &str) -> String {
@@ -251,6 +269,10 @@ impl ArchiveSearchReadStore for OracleRetrievalReadStore {
         }
 
         let tokens = search_tokens(query_text);
+        let ctx_query = oracle_text_query(query_text);
+        if ctx_query.is_none() && filters.object_type.is_some() {
+            return Ok(Vec::new());
+        }
         let literal = query_text.to_lowercase();
         let limit = sql_limit(limit)?;
         let source_type = filters.source_type.map(|value| value.as_str());
@@ -258,8 +280,13 @@ impl ArchiveSearchReadStore for OracleRetrievalReadStore {
         let alias = filters.alias.as_deref().map(str::to_lowercase);
         let path_prefix = filters.path_prefix.as_deref().map(str::to_lowercase);
         let derived_type = filters.object_type.map(|value| value.as_str());
-        let mut binds: Vec<(&str, &dyn ToDbValue)> =
-            vec![("tokens", &tokens), ("row_limit", &limit)];
+        let mut binds: Vec<(&str, &dyn ToDbValue)> = vec![("row_limit", &limit)];
+        if ctx_query.is_some() {
+            binds.extend([
+                ("tokens", &tokens as &dyn ToDbValue),
+                ("ctx_query", &ctx_query),
+            ]);
+        }
         let direct_filter = artifact_filters("a");
         let has_artifact_filters =
             source_type.is_some() || tag.is_some() || alias.is_some() || path_prefix.is_some();
@@ -293,8 +320,20 @@ impl ArchiveSearchReadStore for OracleRetrievalReadStore {
         let started = utc("a.started_at");
         let ended = utc("a.ended_at");
         let derived_rank = token_count(OBJECT_TOKEN_MATCH);
-        let mut branches = vec![format!(
-            "SELECT d.artifact_id AS artifact_id, d.derived_object_id AS record_id,
+        let mut branches = Vec::new();
+        if ctx_query.is_some() {
+            for (hits, matching) in [
+                (
+                    "GREATEST(1, CEIL(SCORE(2) / 10))".to_string(),
+                    "CONTAINS(d.body_text, :ctx_query, 2) > 0".to_string(),
+                ),
+                (
+                    derived_rank,
+                    format!("EXISTS (SELECT 1 FROM tokens q WHERE {OBJECT_TOKEN_MATCH})"),
+                ),
+            ] {
+                branches.push(format!(
+                    "SELECT d.artifact_id AS artifact_id, d.derived_object_id AS record_id,
                     'derived_object' AS match_kind, d.derived_object_type AS object_type,
                     CASE
                         WHEN d.title IS NOT NULL AND d.body_text IS NOT NULL
@@ -302,36 +341,55 @@ impl ArchiveSearchReadStore for OracleRetrievalReadStore {
                         ELSE COALESCE(d.title, DBMS_LOB.SUBSTR(d.body_text, 240, 1))
                     END AS snippet,
                     {started} AS started_at, {ended} AS ended_at,
-                    260 AS base_score, {derived_rank} AS hits
+                    260 AS base_score, {hits} AS hits
              FROM {OBJECT_FROM}
-             WHERE {ACTIVE} AND {derived_artifact_filter} {derived_type_filter}"
-        )];
+             WHERE {ACTIVE} AND {matching} AND {derived_artifact_filter} {derived_type_filter}"
+                ));
+            }
+        }
 
         if derived_type.is_none() {
             binds.push(("literal", &literal));
             let title_rank = token_count("INSTR(LOWER(a.title), q.token) > 0");
-            let segment_rank = token_count("INSTR(LOWER(s.text_content), q.token) > 0");
-            branches.push(format!(
+            if ctx_query.is_some() {
+                branches.push(format!(
                 "SELECT a.artifact_id, a.artifact_id, 'artifact_title', NULL, a.title,
                         {started}, {ended}, 240, {title_rank}
-                 FROM oa_artifact a WHERE {direct_filter}
-                 UNION ALL
-                 SELECT a.artifact_id, t.artifact_note_tag_id, 'note_tag', NULL, t.raw_tag,
+                 FROM oa_artifact a
+                 WHERE EXISTS (SELECT 1 FROM tokens q WHERE INSTR(LOWER(a.title), q.token) > 0) AND {direct_filter}"
+            ));
+                branches.push(format!(
+                    "SELECT a.artifact_id, top_s.segment_id, 'segment', CAST(NULL AS VARCHAR2(64)),
+                        DBMS_LOB.SUBSTR(s.text_content, 240, 1),
+                        {started}, {ended}, 200, top_s.hits
+                 FROM (
+                     SELECT s.segment_id, s.artifact_id, GREATEST(1, CEIL(SCORE(1) / 10)) AS hits
+                     FROM oa_segment s JOIN oa_artifact a ON a.artifact_id = s.artifact_id
+                     WHERE CONTAINS(s.text_content, :ctx_query, 1) > 0 AND {direct_filter}
+                     ORDER BY SCORE(1) DESC, s.segment_id ASC
+                     FETCH FIRST :row_limit ROWS ONLY
+                 ) top_s
+                 JOIN oa_segment s ON s.segment_id = top_s.segment_id
+                 JOIN oa_artifact a ON a.artifact_id = top_s.artifact_id"
+                ));
+            }
+            branches.push(format!(
+                "SELECT a.artifact_id, t.artifact_note_tag_id, 'note_tag', CAST(NULL AS VARCHAR2(64)), t.raw_tag,
                         {started}, {ended}, 380, 1
                  FROM oa_artifact_note_tag t JOIN oa_artifact a ON a.artifact_id = t.artifact_id
                  WHERE INSTR(LOWER(t.raw_tag), :literal) > 0 AND {direct_filter}
                  UNION ALL
-                 SELECT a.artifact_id, na.artifact_note_alias_id, 'note_alias', NULL, na.alias_text,
+                 SELECT a.artifact_id, na.artifact_note_alias_id, 'note_alias', CAST(NULL AS VARCHAR2(64)), na.alias_text,
                         {started}, {ended}, 340, 1
                  FROM oa_artifact_note_alias na JOIN oa_artifact a ON a.artifact_id = na.artifact_id
                  WHERE INSTR(LOWER(na.alias_text), :literal) > 0 AND {direct_filter}
                  UNION ALL
-                 SELECT a.artifact_id, a.artifact_id, 'note_path', NULL, a.source_conversation_key,
+                 SELECT a.artifact_id, a.artifact_id, 'note_path', CAST(NULL AS VARCHAR2(64)), a.source_conversation_key,
                         {started}, {ended}, 300, 1
                  FROM oa_artifact a
                  WHERE INSTR(LOWER(a.source_conversation_key), :literal) > 0 AND {direct_filter}
                  UNION ALL
-                 SELECT a.artifact_id, nl.artifact_note_link_id, 'external_link', NULL,
+                 SELECT a.artifact_id, nl.artifact_note_link_id, 'external_link', CAST(NULL AS VARCHAR2(64)),
                         COALESCE(nl.display_text, nl.external_url, nl.raw_target),
                         {started}, {ended},
                         CASE WHEN LOWER(nl.external_url) = :literal THEN 395
@@ -343,17 +401,16 @@ impl ArchiveSearchReadStore for OracleRetrievalReadStore {
                    AND (INSTR(LOWER(nl.external_url), :literal) > 0
                      OR INSTR(LOWER(nl.display_text), :literal) > 0
                      OR INSTR(LOWER(nl.raw_target), :literal) > 0)
-                   AND {direct_filter}
-                 UNION ALL
-                 SELECT a.artifact_id, s.segment_id, 'segment', NULL,
-                        DBMS_LOB.SUBSTR(s.text_content, 240, 1),
-                        {started}, {ended}, 200, {segment_rank}
-                 FROM oa_segment s JOIN oa_artifact a ON a.artifact_id = s.artifact_id
-                 WHERE {direct_filter}"
+                   AND {direct_filter}"
             ));
         }
+        let with = if ctx_query.is_some() {
+            format!("{TOKENS},")
+        } else {
+            "WITH".to_string()
+        };
         let sql = format!(
-            "{TOKENS}, matches AS ({}), ranked AS (
+            "{with} matches (artifact_id, record_id, match_kind, object_type, snippet, started_at, ended_at, base_score, hits) AS ({}), ranked AS (
                 SELECT m.*, base_score + hits * 10 AS score_hint,
                        ROW_NUMBER() OVER (
                            PARTITION BY record_id ORDER BY base_score + hits * 10 DESC, match_kind
@@ -712,7 +769,8 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
         let limit = sql_limit(limit)?;
         let raw_query = filters.query.as_deref().map(str::trim).unwrap_or_default();
         let tokens = search_tokens(raw_query);
-        if !raw_query.is_empty() && tokens == "[]" {
+        let ctx_query = oracle_text_query(raw_query);
+        if !raw_query.is_empty() && ctx_query.is_none() {
             return Ok(Vec::new());
         }
         let object_type = filters.object_type.map(|value| value.as_str());
@@ -727,27 +785,41 @@ impl DerivedObjectSearchStore for OracleRetrievalReadStore {
             ("row_limit", &limit),
         ];
         let projection = object_projection("d.artifact_id");
-        let (with, score, filter, order) = if raw_query.is_empty() {
-            ("", "NULL".to_string(), "", "NVL(confidence_score, 0) DESC")
+        let sql = if raw_query.is_empty() {
+            format!(
+                "SELECT {projection}, NULL AS score FROM {OBJECT_FROM}
+                 WHERE {ACTIVE} AND {OBJECT_FILTERS}
+                 ORDER BY NVL(confidence_score, 0) DESC, d.derived_object_id
+                 FETCH FIRST :row_limit ROWS ONLY"
+            )
         } else {
-            binds.push(("tokens", &tokens));
-            (
-                TOKENS,
-                token_count(OBJECT_TOKEN_MATCH),
-                "WHERE score > 0",
-                "score DESC",
+            binds.extend([
+                ("tokens", &tokens as &dyn ToDbValue),
+                ("ctx_query", &ctx_query),
+            ]);
+            let title_rank = token_count(OBJECT_TOKEN_MATCH);
+            format!(
+                "{TOKENS}, hits AS (
+                     SELECT d.derived_object_id, GREATEST(1, CEIL(SCORE(1) / 10)) AS score
+                     FROM oa_derived_object d
+                     WHERE {ACTIVE} AND CONTAINS(d.body_text, :ctx_query, 1) > 0 AND {OBJECT_FILTERS}
+                     UNION ALL
+                     SELECT d.derived_object_id, {title_rank} AS score
+                     FROM oa_derived_object d
+                     WHERE {ACTIVE} AND {OBJECT_FILTERS}
+                       AND EXISTS (SELECT 1 FROM tokens q WHERE {OBJECT_TOKEN_MATCH})
+                 ), ranked AS (
+                     SELECT derived_object_id, SUM(score) AS score FROM hits
+                     GROUP BY derived_object_id
+                     ORDER BY score DESC, derived_object_id
+                     FETCH FIRST :row_limit ROWS ONLY
+                 )
+                 SELECT {projection}, r.score FROM ranked r
+                 JOIN oa_derived_object d ON d.derived_object_id = r.derived_object_id
+                 LEFT JOIN oa_artifact a ON a.artifact_id = d.artifact_id
+                 ORDER BY r.score DESC, d.derived_object_id"
             )
         };
-        let sql = format!(
-            "{with}
-             SELECT * FROM (
-                 SELECT {projection}, {score} AS score FROM {OBJECT_FROM}
-                 WHERE {ACTIVE} AND {OBJECT_FILTERS}
-             )
-             {filter}
-             ORDER BY {order}, derived_object_id
-             FETCH FIRST :row_limit ROWS ONLY"
-        );
         let conn = db::connect(&self.config)?;
         query(&conn, &sql, &binds, "search derived objects", |row| {
             decode_object(row, get(row, 15)?, None)
@@ -1172,7 +1244,49 @@ impl CrossArtifactReadStore for OracleRetrievalReadStore {
 
 #[cfg(test)]
 mod tests {
-    use super::search_tokens;
+    use super::{oracle_text_query, search_tokens};
+
+    #[test]
+    fn oracle_text_queries_escape_and_deduplicate_tokens() {
+        for (input, expected) in [
+            ("Kristin Lavransdatter", Some("{kristin} , {lavransdatter}")),
+            (
+                "OR AND NOT about near",
+                Some("{or} , {and} , {not} , {about} , {near}"),
+            ),
+            ("---", None),
+            ("   ", None),
+            ("", None),
+            ("C++ / Rust!", Some("{c} , {rust}")),
+            ("Rust rust RUST c C", Some("{rust} , {c}")),
+            (r"{OR} \ & | ~ % _", Some("{or}")),
+        ] {
+            assert_eq!(oracle_text_query(input).as_deref(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn oracle_text_queries_bound_bytes_and_preserve_complete_tokens() {
+        for input in [
+            "a".repeat(10000),
+            "界".repeat(10000),
+            (0..2000).map(|i| format!("word{i} ")).collect::<String>(),
+        ] {
+            let expression = oracle_text_query(&input).unwrap();
+            assert!(expression.len() <= 3800);
+            let mut seen = std::collections::HashSet::new();
+            for term in expression.split(" , ") {
+                let token = term.strip_prefix('{').unwrap().strip_suffix('}').unwrap();
+                assert!(!token.is_empty());
+                assert!(token.chars().all(char::is_alphanumeric));
+                assert!(seen.insert(token));
+            }
+        }
+        assert_eq!(
+            oracle_text_query(&"a".repeat(10000)),
+            Some(format!("{{{}}}", "a".repeat(3796)))
+        );
+    }
 
     #[test]
     fn search_tokens_respect_the_oracle_json_bind_byte_budget() {
